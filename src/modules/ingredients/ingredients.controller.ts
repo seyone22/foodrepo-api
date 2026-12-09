@@ -92,6 +92,85 @@ export class IngredientsController {
     return data;
   }
 
+  @Get("sitemap")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Lightweight ingredient index for sitemap and SEO discovery",
+  })
+  @ApiQuery({
+    name: "pricedOnly",
+    required: false,
+    type: Boolean,
+    description: "Only include ingredients with mapped supermarket products (default true)",
+  })
+  @ApiQuery({
+    name: "limit",
+    required: false,
+    type: Number,
+    description: "Maximum number of entries to return (default 25000)",
+  })
+  async getSitemapEntries(
+    @Query("pricedOnly") pricedOnlyParam?: string,
+    @Query("limit") limitParam?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const pricedOnly = pricedOnlyParam !== "false";
+    const parsedLimit = limitParam ? Number(limitParam) : undefined;
+    const entries = await this.ingredientsService.getSitemapEntries({
+      pricedOnly,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+    });
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=3600, stale-while-revalidate=86400",
+    );
+    return {
+      total: entries.length,
+      pricedOnly,
+      entries,
+    };
+  }
+
+  @Get("prices-today")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Sri Lanka Grocery Prices Today (top household staples across supermarkets)",
+  })
+  async getPricesToday(
+    @Query("limit") limitParam?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const parsedLimit = limitParam ? Number(limitParam) : 35;
+    const data = await this.ingredientsService.getPricesToday(
+      Number.isFinite(parsedLimit) ? parsedLimit : 35,
+    );
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=1800, stale-while-revalidate=3600",
+    );
+    return data;
+  }
+
+  @Get("movers")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Biggest weekly supermarket price drops, spikes, and cross-store spreads",
+  })
+  async getPriceMovers(
+    @Query("limit") limitParam?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const parsedLimit = limitParam ? Number(limitParam) : 15;
+    const data = await this.ingredientsService.getPriceMovers(
+      Number.isFinite(parsedLimit) ? parsedLimit : 15,
+    );
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=1800, stale-while-revalidate=3600",
+    );
+    return data;
+  }
+
   @Post()
   @UseGuards(AdminApiKeyGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -261,9 +340,15 @@ export class IngredientsController {
     @Query("includeProducts") includeProducts?: string,
     @Res({ passthrough: true }) res?: Response,
   ) {
+    const resolvedId =
+      await this.ingredientsService.resolveIngredientIdentifier(id);
+    if (!resolvedId) {
+      throw new NotFoundException("Ingredient not found");
+    }
+
     const withProducts = includeProducts === "true";
     const data = await this.ingredientsService.getIngredientById(
-      id,
+      resolvedId,
       withProducts,
     );
 
@@ -465,7 +550,13 @@ export class IngredientsController {
   })
   @ApiResponse({ status: 404, description: "Ingredient not found." })
   async getIngredientPrices(@Param("id") id: string) {
-    const data = await this.ingredientsService.getIngredientPrices(id);
+    const resolvedId =
+      await this.ingredientsService.resolveIngredientIdentifier(id);
+    if (!resolvedId) {
+      throw new NotFoundException("Ingredient not found");
+    }
+
+    const data = await this.ingredientsService.getIngredientPrices(resolvedId);
 
     if (!data) {
       throw new NotFoundException("Ingredient not found");

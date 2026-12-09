@@ -1680,6 +1680,542 @@ Use valid JSON only.`;
       throw err;
     }
   }
+
+  /**
+   * Lightweight list of ingredients for SEO sitemap generation and featured staples.
+   * Ordered by mapped Sri Lankan retail product count descending.
+   */
+  async getSitemapEntries(options: {
+    pricedOnly?: boolean;
+    limit?: number;
+  } = {}): Promise<
+    Array<{
+      id: string;
+      name: string;
+      updatedAt: string;
+      productCount: number;
+    }>
+  > {
+    const pricedOnly = options.pricedOnly !== false;
+    const limit =
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(Math.max(Math.floor(options.limit), 1), 25000)
+        : 25000;
+
+    const result = await db.execute(sql`
+      WITH counts AS (
+        SELECT
+          unnest(m.matched_ingredients) AS ingredient_id,
+          COUNT(DISTINCT m.product_id)::int AS product_count
+        FROM foodrepo.mappings m
+        WHERE m.matched_ingredients IS NOT NULL
+        GROUP BY 1
+      )
+      SELECT
+        i.id::text AS id,
+        i.name AS name,
+        COALESCE(i.updated_at, i.last_modified, i.created_at) AS updated_at,
+        COALESCE(c.product_count, 0)::int AS product_count
+      FROM foodrepo.ingredients i
+      LEFT JOIN counts c ON c.ingredient_id = i.id
+      WHERE (${pricedOnly ? sql`COALESCE(c.product_count, 0) > 0` : sql`TRUE`})
+      ORDER BY COALESCE(c.product_count, 0) DESC, i.updated_at DESC
+      LIMIT ${limit}
+    `);
+
+    const rows = Array.isArray(result)
+      ? result
+      : ((result as { rows?: unknown[] }).rows ?? []);
+
+    return (rows as Array<Record<string, unknown>>).map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      updatedAt:
+        row.updated_at instanceof Date
+          ? row.updated_at.toISOString()
+          : new Date(String(row.updated_at || Date.now())).toISOString(),
+      productCount: Number(row.product_count || 0),
+    }));
+  }
+
+  /**
+   * Resolves either a UUID or a URL slug (e.g. "green-chili") to a canonical ingredient UUID.
+   */
+  async resolveIngredientIdentifier(idOrSlug: string): Promise<string | null> {
+    const trimmed = (idOrSlug || "").trim();
+    if (!trimmed) return null;
+
+    if (
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        trimmed,
+      )
+    ) {
+      return trimmed;
+    }
+
+    const normalizedSlug = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
+    if (!normalizedSlug) return null;
+
+    const result = await db.execute(sql`
+      SELECT id::text AS id
+      FROM foodrepo.ingredients
+      WHERE trim(both '-' from regexp_replace(lower(trim(name)), '[^a-z0-9]+', '-', 'g')) = ${normalizedSlug}
+      LIMIT 1
+    `);
+
+    const rows = Array.isArray(result)
+      ? result
+      : ((result as { rows?: unknown[] }).rows ?? []);
+
+    if (rows.length > 0) {
+      return String((rows[0] as Record<string, unknown>).id);
+    }
+
+    return null;
+  }
+
+  /**
+   * Live Sri Lankan household staples price table ("Sri Lanka Grocery Prices Today").
+   * Computes cheapest store, price spread across supermarkets, and 7d / 30d % changes from price_histories.
+   */
+  async getPricesToday(limit = 35): Promise<{
+    updatedAt: string;
+    items: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      productCount: number;
+      storeCount: number;
+      cheapestPrice: number;
+      cheapestStore: string;
+      cheapestProduct: string;
+      cheapestUnit: string | null;
+      cheapestQuantity: number | null;
+      highestPrice: number;
+      highestStore: string;
+      spreadPct: number;
+      change7dPct: number | null;
+      change30dPct: number | null;
+      stores: Array<{
+        store: string;
+        minPrice: number;
+        productName: string;
+        unit: string | null;
+        quantity: number | null;
+      }>;
+    }>;
+  }> {
+    const safeLimit = Math.min(Math.max(Math.floor(limit), 5), 60);
+    const stapleNames = [
+      "rice",
+      "coconut",
+      "lime",
+      "green chili",
+      "onion",
+      "red onion",
+      "garlic",
+      "ginger",
+      "potato",
+      "tomato",
+      "carrot",
+      "cabbage",
+      "beans",
+      "pumpkin",
+      "brinjal",
+      "lentil",
+      "red lentil",
+      "egg",
+      "chicken",
+      "fish",
+      "milk powder",
+      "milk",
+      "butter",
+      "sugar",
+      "salt",
+      "wheat flour",
+      "bread",
+      "tea",
+      "coconut oil",
+      "chili powder",
+      "turmeric",
+      "curry leaves",
+      "cinnamon",
+      "banana",
+      "papaya",
+    ];
+
+    const result = await db.execute(sql`
+      WITH staple_ingredients AS (
+        SELECT
+          i.id,
+          i.name,
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+          CASE WHEN lower(trim(i.name)) = ANY(ARRAY[${sql.join(
+            stapleNames.map((n) => sql`${n}`),
+            sql`, `,
+          )}]) THEN 1 ELSE 0 END AS is_staple
+        FROM foodrepo.ingredients i
+      ),
+      mapped_products AS (
+        SELECT
+          si.id AS ingredient_id,
+          si.name AS ingredient_name,
+          si.slug,
+          si.is_staple,
+          p.id AS product_id,
+          p.name AS product_name,
+          p.price,
+          p.unit,
+          p.quantity,
+          ps.name AS store_name
+        FROM staple_ingredients si
+        JOIN foodrepo.mappings m ON si.id = ANY(m.matched_ingredients)
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+        WHERE p.price IS NOT NULL AND p.price > 0
+      ),
+      hist_7d AS (
+        SELECT DISTINCT ON (ph.product_id)
+          ph.product_id,
+          ph.price AS price_7d
+        FROM foodrepo.price_histories ph
+        WHERE ph.timestamp <= NOW() - INTERVAL '7 days'
+          AND ph.timestamp >= NOW() - INTERVAL '21 days'
+          AND ph.price > 0
+        ORDER BY ph.product_id, ph.timestamp DESC
+      ),
+      hist_30d AS (
+        SELECT DISTINCT ON (ph.product_id)
+          ph.product_id,
+          ph.price AS price_30d
+        FROM foodrepo.price_histories ph
+        WHERE ph.timestamp <= NOW() - INTERVAL '30 days'
+          AND ph.timestamp >= NOW() - INTERVAL '60 days'
+          AND ph.price > 0
+        ORDER BY ph.product_id, ph.timestamp DESC
+      ),
+      store_best AS (
+        SELECT DISTINCT ON (mp.ingredient_id, mp.store_name)
+          mp.ingredient_id,
+          mp.ingredient_name,
+          mp.slug,
+          mp.is_staple,
+          mp.store_name,
+          mp.product_id,
+          mp.product_name,
+          mp.price,
+          mp.unit,
+          mp.quantity,
+          h7.price_7d,
+          h30.price_30d
+        FROM mapped_products mp
+        LEFT JOIN hist_7d h7 ON h7.product_id = mp.product_id
+        LEFT JOIN hist_30d h30 ON h30.product_id = mp.product_id
+        ORDER BY mp.ingredient_id, mp.store_name, mp.price ASC
+      ),
+      ingredient_totals AS (
+        SELECT
+          ingredient_id,
+          COUNT(DISTINCT product_id)::int AS product_count,
+          COUNT(DISTINCT store_name)::int AS store_count
+        FROM mapped_products
+        GROUP BY ingredient_id
+      )
+      SELECT
+        sb.ingredient_id::text AS id,
+        sb.ingredient_name AS name,
+        sb.slug,
+        sb.is_staple,
+        it.product_count,
+        it.store_count,
+        sb.store_name,
+        sb.product_name,
+        sb.price,
+        sb.unit,
+        sb.quantity,
+        sb.price_7d,
+        sb.price_30d
+      FROM store_best sb
+      JOIN ingredient_totals it ON it.ingredient_id = sb.ingredient_id
+      WHERE sb.is_staple = 1 OR it.store_count >= 2
+      ORDER BY sb.is_staple DESC, it.store_count DESC, it.product_count DESC, sb.price ASC
+    `);
+
+    const rows = (
+      Array.isArray(result)
+        ? result
+        : ((result as { rows?: unknown[] }).rows ?? [])
+    ) as Array<Record<string, unknown>>;
+
+    const grouped = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        slug: string;
+        isStaple: number;
+        productCount: number;
+        storeCount: number;
+        stores: Array<{
+          store: string;
+          minPrice: number;
+          productName: string;
+          unit: string | null;
+          quantity: number | null;
+          price7d: number | null;
+          price30d: number | null;
+        }>;
+      }
+    >();
+
+    for (const row of rows) {
+      const id = String(row.id);
+      if (!grouped.has(id)) {
+        grouped.set(id, {
+          id,
+          name: String(row.name),
+          slug: String(row.slug),
+          isStaple: Number(row.is_staple || 0),
+          productCount: Number(row.product_count || 0),
+          storeCount: Number(row.store_count || 0),
+          stores: [],
+        });
+      }
+      grouped.get(id)!.stores.push({
+        store: String(row.store_name),
+        minPrice: Number(row.price),
+        productName: String(row.product_name),
+        unit: row.unit ? String(row.unit) : null,
+        quantity: row.quantity != null ? Number(row.quantity) : null,
+        price7d: row.price_7d != null ? Number(row.price_7d) : null,
+        price30d: row.price_30d != null ? Number(row.price_30d) : null,
+      });
+    }
+
+    const items = Array.from(grouped.values())
+      .sort(
+        (a, b) =>
+          b.isStaple - a.isStaple ||
+          b.storeCount - a.storeCount ||
+          b.productCount - a.productCount,
+      )
+      .slice(0, safeLimit)
+      .map((entry) => {
+        const sortedStores = [...entry.stores].sort(
+          (a, b) => a.minPrice - b.minPrice,
+        );
+        const cheapest = sortedStores[0];
+        const highest = sortedStores[sortedStores.length - 1];
+        const spreadPct =
+          cheapest.minPrice > 0
+            ? Math.round(
+                ((highest.minPrice - cheapest.minPrice) / cheapest.minPrice) *
+                  1000,
+              ) / 10
+            : 0;
+
+        const change7dPct =
+          cheapest.price7d && cheapest.price7d > 0
+            ? Math.round(
+                ((cheapest.minPrice - cheapest.price7d) / cheapest.price7d) *
+                  1000,
+              ) / 10
+            : null;
+
+        const change30dPct =
+          cheapest.price30d && cheapest.price30d > 0
+            ? Math.round(
+                ((cheapest.minPrice - cheapest.price30d) / cheapest.price30d) *
+                  1000,
+              ) / 10
+            : null;
+
+        return {
+          id: entry.id,
+          name: entry.name,
+          slug: entry.slug,
+          productCount: entry.productCount,
+          storeCount: entry.storeCount,
+          cheapestPrice: cheapest.minPrice,
+          cheapestStore: cheapest.store,
+          cheapestProduct: cheapest.productName,
+          cheapestUnit: cheapest.unit,
+          cheapestQuantity: cheapest.quantity,
+          highestPrice: highest.minPrice,
+          highestStore: highest.store,
+          spreadPct,
+          change7dPct,
+          change30dPct,
+          stores: sortedStores.map((s) => ({
+            store: s.store,
+            minPrice: s.minPrice,
+            productName: s.productName,
+            unit: s.unit,
+            quantity: s.quantity,
+          })),
+        };
+      });
+
+    return {
+      updatedAt: new Date().toISOString(),
+      items,
+    };
+  }
+
+  /**
+   * Biggest weekly price drops, price spikes, and cross-supermarket price spreads.
+   */
+  async getPriceMovers(limit = 15): Promise<{
+    updatedAt: string;
+    drops: Array<{
+      productId: string;
+      productName: string;
+      store: string;
+      ingredientId: string | null;
+      ingredientName: string | null;
+      ingredientSlug: string | null;
+      currentPrice: number;
+      previousPrice: number;
+      pctChange: number;
+      unit: string | null;
+      quantity: number | null;
+    }>;
+    spikes: Array<{
+      productId: string;
+      productName: string;
+      store: string;
+      ingredientId: string | null;
+      ingredientName: string | null;
+      ingredientSlug: string | null;
+      currentPrice: number;
+      previousPrice: number;
+      pctChange: number;
+      unit: string | null;
+      quantity: number | null;
+    }>;
+    spreads: Array<{
+      ingredientId: string;
+      ingredientName: string;
+      ingredientSlug: string;
+      storeCount: number;
+      cheapestStore: string;
+      cheapestPrice: number;
+      cheapestProduct: string;
+      highestStore: string;
+      highestPrice: number;
+      highestProduct: string;
+      spreadPct: number;
+    }>;
+  }> {
+    const safeLimit = Math.min(Math.max(Math.floor(limit), 5), 30);
+
+    const moversResult = await db.execute(sql`
+      WITH prev_prices AS (
+        SELECT DISTINCT ON (ph.product_id)
+          ph.product_id,
+          ph.price AS prev_price
+        FROM foodrepo.price_histories ph
+        WHERE ph.timestamp <= NOW() - INTERVAL '6 days'
+          AND ph.timestamp >= NOW() - INTERVAL '30 days'
+          AND ph.price > 0
+        ORDER BY ph.product_id, ph.timestamp DESC
+      ),
+      product_ing AS (
+        SELECT DISTINCT ON (m.product_id)
+          m.product_id,
+          i.id AS ingredient_id,
+          i.name AS ingredient_name,
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS ingredient_slug
+        FROM foodrepo.mappings m
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE m.matched_ingredients IS NOT NULL AND array_length(m.matched_ingredients, 1) > 0
+      )
+      SELECT
+        p.id::text AS product_id,
+        p.name AS product_name,
+        ps.name AS store,
+        pi.ingredient_id::text AS ingredient_id,
+        pi.ingredient_name,
+        pi.ingredient_slug,
+        p.price AS current_price,
+        pp.prev_price AS previous_price,
+        ROUND((((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) * 100)::numeric, 1) AS pct_change,
+        p.unit,
+        p.quantity
+      FROM foodrepo.products p
+      JOIN prev_prices pp ON pp.product_id = p.id
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      LEFT JOIN product_ing pi ON pi.product_id = p.id
+      WHERE p.price > 20
+        AND pp.prev_price > 20
+        AND p.price <> pp.prev_price
+        AND ABS((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) BETWEEN 0.05 AND 3.0
+    `);
+
+    const moverRows = (
+      Array.isArray(moversResult)
+        ? moversResult
+        : ((moversResult as { rows?: unknown[] }).rows ?? [])
+    ) as Array<Record<string, unknown>>;
+
+    const mapMover = (r: Record<string, unknown>) => ({
+      productId: String(r.product_id),
+      productName: String(r.product_name),
+      store: String(r.store),
+      ingredientId: r.ingredient_id ? String(r.ingredient_id) : null,
+      ingredientName: r.ingredient_name ? String(r.ingredient_name) : null,
+      ingredientSlug: r.ingredient_slug ? String(r.ingredient_slug) : null,
+      currentPrice: Number(r.current_price),
+      previousPrice: Number(r.previous_price),
+      pctChange: Number(r.pct_change),
+      unit: r.unit ? String(r.unit) : null,
+      quantity: r.quantity != null ? Number(r.quantity) : null,
+    });
+
+    const mappedMovers = moverRows.map(mapMover);
+    const drops = mappedMovers
+      .filter((m) => m.pctChange <= -5)
+      .sort((a, b) => a.pctChange - b.pctChange)
+      .slice(0, safeLimit);
+
+    const spikes = mappedMovers
+      .filter((m) => m.pctChange >= 5)
+      .sort((a, b) => b.pctChange - a.pctChange)
+      .slice(0, safeLimit);
+
+    // Biggest same-ingredient price spreads across supermarkets
+    const todayData = await this.getPricesToday(40);
+    const spreads = todayData.items
+      .filter((item) => item.storeCount >= 2 && item.spreadPct >= 10)
+      .sort((a, b) => b.spreadPct - a.spreadPct)
+      .slice(0, safeLimit)
+      .map((item) => ({
+        ingredientId: item.id,
+        ingredientName: item.name,
+        ingredientSlug: item.slug,
+        storeCount: item.storeCount,
+        cheapestStore: item.cheapestStore,
+        cheapestPrice: item.cheapestPrice,
+        cheapestProduct: item.cheapestProduct,
+        highestStore: item.highestStore,
+        highestPrice: item.highestPrice,
+        highestProduct:
+          item.stores[item.stores.length - 1]?.productName ??
+          item.cheapestProduct,
+        spreadPct: item.spreadPct,
+      }));
+
+    return {
+      updatedAt: new Date().toISOString(),
+      drops,
+      spikes,
+      spreads,
+    };
+  }
 }
 
 function mergeArrays(existing: any[] = [], incoming: any[] = []): string[] {
