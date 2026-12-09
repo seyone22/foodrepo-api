@@ -1780,9 +1780,10 @@ Use valid JSON only.`;
 
   /**
    * Live Sri Lankan household staples price table ("Sri Lanka Grocery Prices Today").
-   * Computes cheapest store, price spread across supermarkets, and 7d / 30d % changes from price_histories.
+   * Restricts strictly to homogeneous, comparable produce & pantry staples and normalizes
+   * weight/volume SKUs to Rs./kg or Rs./L so pack sizes are compared apples-to-apples.
    */
-  async getPricesToday(limit = 35): Promise<{
+  async getPricesToday(limit = 30): Promise<{
     updatedAt: string;
     items: Array<{
       id: string;
@@ -1790,6 +1791,7 @@ Use valid JSON only.`;
       slug: string;
       productCount: number;
       storeCount: number;
+      priceUnit: string;
       cheapestPrice: number;
       cheapestStore: string;
       cheapestProduct: string;
@@ -1809,12 +1811,12 @@ Use valid JSON only.`;
       }>;
     }>;
   }> {
-    const safeLimit = Math.min(Math.max(Math.floor(limit), 5), 60);
+    const safeLimit = Math.min(Math.max(Math.floor(limit), 5), 40);
+    // Homogeneous staples only (excludes broad umbrella categories like "tea", "fish", "chicken", "bread", "rice")
     const stapleNames = [
-      "rice",
-      "coconut",
       "lime",
       "green chili",
+      "coconut",
       "onion",
       "red onion",
       "garlic",
@@ -1824,26 +1826,24 @@ Use valid JSON only.`;
       "carrot",
       "cabbage",
       "beans",
+      "green bean",
       "pumpkin",
+      "eggplant",
       "brinjal",
-      "lentil",
+      "beetroot",
+      "cucumber",
+      "bitter gourd",
       "red lentil",
+      "lentil",
       "egg",
-      "chicken",
-      "fish",
       "milk powder",
-      "milk",
       "butter",
       "sugar",
       "salt",
       "wheat flour",
-      "bread",
-      "tea",
       "coconut oil",
       "chili powder",
       "turmeric",
-      "curry leaves",
-      "cinnamon",
       "banana",
       "papaya",
     ];
@@ -1853,35 +1853,73 @@ Use valid JSON only.`;
         SELECT
           i.id,
           i.name,
-          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
-          CASE WHEN lower(trim(i.name)) = ANY(ARRAY[${sql.join(
-            stapleNames.map((n) => sql`${n}`),
-            sql`, `,
-          )}]) THEN 1 ELSE 0 END AS is_staple
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug
         FROM foodrepo.ingredients i
+        WHERE lower(trim(i.name)) = ANY(ARRAY[${sql.join(
+          stapleNames.map((n) => sql`${n}`),
+          sql`, `,
+        )}])
       ),
       mapped_products AS (
         SELECT
           si.id AS ingredient_id,
           si.name AS ingredient_name,
           si.slug,
-          si.is_staple,
           p.id AS product_id,
           p.name AS product_name,
-          p.price,
+          p.price AS raw_price,
           p.unit,
           p.quantity,
-          ps.name AS store_name
+          ps.name AS store_name,
+          CASE
+            WHEN lower(coalesce(p.unit, '')) IN ('kg', 'kilogram', 'kgs') AND coalesce(p.quantity, 0) >= 0.2
+              THEN p.price / p.quantity
+            WHEN lower(coalesce(p.unit, '')) IN ('g', 'gm', 'gms', 'gram', 'grams') AND coalesce(p.quantity, 0) >= 100
+              THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(coalesce(p.unit, '')) IN ('l', 'ltr', 'liter', 'litre', 'litres') AND coalesce(p.quantity, 0) >= 0.2
+              THEN p.price / p.quantity
+            WHEN lower(coalesce(p.unit, '')) IN ('ml', 'milliliter', 'millilitre') AND coalesce(p.quantity, 0) >= 100
+              THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(coalesce(p.unit, '')) IN ('unit', 'each', 'pcs', 'pc', 'pack', 'ea') AND coalesce(p.quantity, 1) >= 1
+              THEN p.price / greatest(coalesce(p.quantity, 1), 1)
+            ELSE NULL
+          END AS norm_price,
+          CASE
+            WHEN lower(coalesce(p.unit, '')) IN ('kg', 'kilogram', 'kgs', 'g', 'gm', 'gms', 'gram', 'grams') THEN 'kg'
+            WHEN lower(coalesce(p.unit, '')) IN ('l', 'ltr', 'liter', 'litre', 'litres', 'ml', 'milliliter', 'millilitre') THEN 'L'
+            WHEN lower(coalesce(p.unit, '')) IN ('unit', 'each', 'pcs', 'pc', 'pack', 'ea') THEN 'unit'
+            ELSE NULL
+          END AS norm_unit
         FROM staple_ingredients si
         JOIN foodrepo.mappings m ON si.id = ANY(m.matched_ingredients)
         JOIN foodrepo.products p ON p.id = m.product_id
         JOIN foodrepo.price_sources ps ON ps.id = p.source_id
         WHERE p.price IS NOT NULL AND p.price > 0
       ),
+      valid_products AS (
+        SELECT * FROM mapped_products
+        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_unit IS NOT NULL
+      ),
+      dominant_unit AS (
+        SELECT DISTINCT ON (ingredient_id)
+          ingredient_id,
+          norm_unit
+        FROM (
+          SELECT ingredient_id, norm_unit, COUNT(*)::int AS cnt
+          FROM valid_products
+          GROUP BY ingredient_id, norm_unit
+        ) u
+        ORDER BY ingredient_id, cnt DESC
+      ),
+      aligned_products AS (
+        SELECT vp.*
+        FROM valid_products vp
+        JOIN dominant_unit du ON du.ingredient_id = vp.ingredient_id AND du.norm_unit = vp.norm_unit
+      ),
       hist_7d AS (
         SELECT DISTINCT ON (ph.product_id)
           ph.product_id,
-          ph.price AS price_7d
+          ph.price AS raw_price_7d
         FROM foodrepo.price_histories ph
         WHERE ph.timestamp <= NOW() - INTERVAL '7 days'
           AND ph.timestamp >= NOW() - INTERVAL '21 days'
@@ -1891,7 +1929,7 @@ Use valid JSON only.`;
       hist_30d AS (
         SELECT DISTINCT ON (ph.product_id)
           ph.product_id,
-          ph.price AS price_30d
+          ph.price AS raw_price_30d
         FROM foodrepo.price_histories ph
         WHERE ph.timestamp <= NOW() - INTERVAL '30 days'
           AND ph.timestamp >= NOW() - INTERVAL '60 days'
@@ -1899,50 +1937,52 @@ Use valid JSON only.`;
         ORDER BY ph.product_id, ph.timestamp DESC
       ),
       store_best AS (
-        SELECT DISTINCT ON (mp.ingredient_id, mp.store_name)
-          mp.ingredient_id,
-          mp.ingredient_name,
-          mp.slug,
-          mp.is_staple,
-          mp.store_name,
-          mp.product_id,
-          mp.product_name,
-          mp.price,
-          mp.unit,
-          mp.quantity,
-          h7.price_7d,
-          h30.price_30d
-        FROM mapped_products mp
-        LEFT JOIN hist_7d h7 ON h7.product_id = mp.product_id
-        LEFT JOIN hist_30d h30 ON h30.product_id = mp.product_id
-        ORDER BY mp.ingredient_id, mp.store_name, mp.price ASC
+        SELECT DISTINCT ON (ap.ingredient_id, ap.store_name)
+          ap.ingredient_id,
+          ap.ingredient_name,
+          ap.slug,
+          ap.norm_unit,
+          ap.store_name,
+          ap.product_id,
+          ap.product_name,
+          ap.norm_price,
+          ap.raw_price,
+          ap.unit,
+          ap.quantity,
+          h7.raw_price_7d,
+          h30.raw_price_30d
+        FROM aligned_products ap
+        LEFT JOIN hist_7d h7 ON h7.product_id = ap.product_id
+        LEFT JOIN hist_30d h30 ON h30.product_id = ap.product_id
+        ORDER BY ap.ingredient_id, ap.store_name, ap.norm_price ASC
       ),
       ingredient_totals AS (
         SELECT
           ingredient_id,
           COUNT(DISTINCT product_id)::int AS product_count,
           COUNT(DISTINCT store_name)::int AS store_count
-        FROM mapped_products
+        FROM aligned_products
         GROUP BY ingredient_id
       )
       SELECT
         sb.ingredient_id::text AS id,
         sb.ingredient_name AS name,
         sb.slug,
-        sb.is_staple,
+        sb.norm_unit AS price_unit,
         it.product_count,
         it.store_count,
         sb.store_name,
         sb.product_name,
-        sb.price,
+        sb.norm_price AS price,
+        sb.raw_price,
         sb.unit,
         sb.quantity,
-        sb.price_7d,
-        sb.price_30d
+        sb.raw_price_7d,
+        sb.raw_price_30d
       FROM store_best sb
       JOIN ingredient_totals it ON it.ingredient_id = sb.ingredient_id
-      WHERE sb.is_staple = 1 OR it.store_count >= 2
-      ORDER BY sb.is_staple DESC, it.store_count DESC, it.product_count DESC, sb.price ASC
+      WHERE it.store_count >= 2
+      ORDER BY it.store_count DESC, it.product_count DESC, sb.norm_price ASC
     `);
 
     const rows = (
@@ -1957,17 +1997,18 @@ Use valid JSON only.`;
         id: string;
         name: string;
         slug: string;
-        isStaple: number;
+        priceUnit: string;
         productCount: number;
         storeCount: number;
         stores: Array<{
           store: string;
           minPrice: number;
+          rawPrice: number;
           productName: string;
           unit: string | null;
           quantity: number | null;
-          price7d: number | null;
-          price30d: number | null;
+          rawPrice7d: number | null;
+          rawPrice30d: number | null;
         }>;
       }
     >();
@@ -1979,7 +2020,7 @@ Use valid JSON only.`;
           id,
           name: String(row.name),
           slug: String(row.slug),
-          isStaple: Number(row.is_staple || 0),
+          priceUnit: String(row.price_unit || "kg"),
           productCount: Number(row.product_count || 0),
           storeCount: Number(row.store_count || 0),
           stores: [],
@@ -1987,21 +2028,21 @@ Use valid JSON only.`;
       }
       grouped.get(id)!.stores.push({
         store: String(row.store_name),
-        minPrice: Number(row.price),
+        minPrice: Math.round(Number(row.price)),
+        rawPrice: Number(row.raw_price),
         productName: String(row.product_name),
         unit: row.unit ? String(row.unit) : null,
         quantity: row.quantity != null ? Number(row.quantity) : null,
-        price7d: row.price_7d != null ? Number(row.price_7d) : null,
-        price30d: row.price_30d != null ? Number(row.price_30d) : null,
+        rawPrice7d: row.raw_price_7d != null ? Number(row.raw_price_7d) : null,
+        rawPrice30d:
+          row.raw_price_30d != null ? Number(row.raw_price_30d) : null,
       });
     }
 
     const items = Array.from(grouped.values())
       .sort(
         (a, b) =>
-          b.isStaple - a.isStaple ||
-          b.storeCount - a.storeCount ||
-          b.productCount - a.productCount,
+          b.storeCount - a.storeCount || b.productCount - a.productCount,
       )
       .slice(0, safeLimit)
       .map((entry) => {
@@ -2019,17 +2060,19 @@ Use valid JSON only.`;
             : 0;
 
         const change7dPct =
-          cheapest.price7d && cheapest.price7d > 0
+          cheapest.rawPrice7d && cheapest.rawPrice7d > 0
             ? Math.round(
-                ((cheapest.minPrice - cheapest.price7d) / cheapest.price7d) *
+                ((cheapest.rawPrice - cheapest.rawPrice7d) /
+                  cheapest.rawPrice7d) *
                   1000,
               ) / 10
             : null;
 
         const change30dPct =
-          cheapest.price30d && cheapest.price30d > 0
+          cheapest.rawPrice30d && cheapest.rawPrice30d > 0
             ? Math.round(
-                ((cheapest.minPrice - cheapest.price30d) / cheapest.price30d) *
+                ((cheapest.rawPrice - cheapest.rawPrice30d) /
+                  cheapest.rawPrice30d) *
                   1000,
               ) / 10
             : null;
@@ -2038,6 +2081,7 @@ Use valid JSON only.`;
           id: entry.id,
           name: entry.name,
           slug: entry.slug,
+          priceUnit: entry.priceUnit,
           productCount: entry.productCount,
           storeCount: entry.storeCount,
           cheapestPrice: cheapest.minPrice,
