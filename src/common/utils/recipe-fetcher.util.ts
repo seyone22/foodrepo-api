@@ -1,5 +1,7 @@
 import { execFile } from "child_process";
+import { lookup } from "dns/promises";
 import * as fs from "fs";
+import * as net from "net";
 import { BadRequestException, Logger } from "@nestjs/common";
 
 // Load playwright-extra with stealth plugin to bypass bot/Cloudflare heuristics
@@ -14,6 +16,86 @@ try {
 }
 
 const logger = new Logger("RecipeFetcher");
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, "");
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (net.isIPv6(normalized)) {
+    if (normalized === "::1" || normalized === "::") return true;
+    if (
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      normalized.startsWith("fe80") ||
+      normalized.startsWith("ff")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicHttpUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new BadRequestException("Invalid recipe URL.");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BadRequestException(
+      "Only http:// and https:// recipe URLs are allowed.",
+    );
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw new BadRequestException("Internal or local recipe URLs are not allowed.");
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new BadRequestException("Private or reserved IP URLs are not allowed.");
+    }
+    return parsed;
+  }
+
+  try {
+    const records = await lookup(host, { all: true });
+    if (!records || records.length === 0) {
+      throw new BadRequestException("Could not resolve recipe URL hostname.");
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new BadRequestException(
+          "Recipe URL resolved to a private or internal network address.",
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof BadRequestException) throw err;
+    throw new BadRequestException("Could not resolve recipe URL hostname.");
+  }
+
+  return parsed;
+}
 
 export function isBotBlockPage(html: string): boolean {
   if (!html || html.length < 500) return true;
@@ -54,6 +136,12 @@ function fetchViaCurl(url: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const args = [
       "-sL",
+      "--proto",
+      "=http,https",
+      "--proto-redir",
+      "=http,https",
+      "--max-redirs",
+      "5",
       "--compressed",
       "-A",
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -177,6 +265,8 @@ async function fetchViaPlaywright(url: string): Promise<string> {
  * Tier 3: Stealth Playwright browser instance with Linux container optimizations.
  */
 export async function fetchRecipeHtml(url: string): Promise<string> {
+  await assertSafePublicHttpUrl(url);
+
   const browserHeaders = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
