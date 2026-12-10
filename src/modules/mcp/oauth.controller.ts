@@ -15,12 +15,27 @@ import * as crypto from "crypto";
 import {
   consumeAuthorizationCode,
   createAuthorizationCode,
+  getRegisteredRedirectUris,
+  registerClientRedirectUris,
 } from "./oauth.store";
 import {
   filterReadOnlyScopes,
   READ_ONLY_MCP_SCOPES,
   signMcpToken,
 } from "./mcp-auth.util";
+
+const TRUSTED_REDIRECT_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "claude.ai",
+  "chatgpt.com",
+  "chat.openai.com",
+  "antigravity.google",
+  "cursor.sh",
+  "vscode.dev",
+  "food.seyone.dev",
+  "seyone.dev",
+]);
 
 function escapeHtml(value: string): string {
   return value
@@ -31,10 +46,40 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function isSafeRedirectUri(uri: string): boolean {
+function isSafeRedirectUri(uri: string, clientId?: string): boolean {
   try {
     const parsed = new URL(uri);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+
+    // 1. Exact match against dynamically registered redirect_uris for this client
+    if (clientId) {
+      const registered = getRegisteredRedirectUris(clientId);
+      if (registered.includes(uri)) {
+        return true;
+      }
+    }
+
+    const host = parsed.hostname.toLowerCase();
+
+    // 2. Standard loopback callback for local MCP CLI clients (http or https)
+    if (host === "localhost" || host === "127.0.0.1") {
+      return true;
+    }
+
+    // 3. Trusted HTTPS MCP client hosts
+    if (parsed.protocol === "https:") {
+      if (
+        TRUSTED_REDIRECT_HOSTS.has(host) ||
+        host.endsWith(".seyone.dev") ||
+        host.endsWith(".claude.ai")
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   } catch {
     return false;
   }
@@ -62,7 +107,7 @@ export class OAuthController {
       ? String(query.code_challenge_method)
       : undefined;
 
-    if (!redirectUri || !isSafeRedirectUri(redirectUri)) {
+    if (!redirectUri || !isSafeRedirectUri(redirectUri, clientId)) {
       return res
         .status(HttpStatus.BAD_REQUEST)
         .send("Missing or invalid redirect_uri");
@@ -160,7 +205,7 @@ export class OAuthController {
       ? String(body.code_challenge_method)
       : undefined;
 
-    if (!redirectUri || !isSafeRedirectUri(redirectUri)) {
+    if (!redirectUri || !isSafeRedirectUri(redirectUri, clientId)) {
       return res.status(HttpStatus.BAD_REQUEST).send("Missing or invalid redirect_uri");
     }
 
@@ -293,13 +338,17 @@ export class OAuthController {
   async postRegister(@Body() body: any) {
     const clientId = `gemini_${crypto.randomBytes(8).toString("hex")}`;
     const clientSecret = `secret_${crypto.randomBytes(16).toString("hex")}`;
+    const redirectUris = Array.isArray(body?.redirect_uris)
+      ? body.redirect_uris
+      : [];
+    registerClientRedirectUris(clientId, redirectUris);
 
     return {
       client_id: clientId,
       client_secret: clientSecret,
       client_id_issued_at: Math.floor(Date.now() / 1000),
       client_name: body?.client_name || "Gemini Spark Client",
-      redirect_uris: body?.redirect_uris || [],
+      redirect_uris: redirectUris,
       grant_types: ["authorization_code", "client_credentials", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "client_secret_post",

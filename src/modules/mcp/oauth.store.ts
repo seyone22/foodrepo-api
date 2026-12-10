@@ -12,11 +12,31 @@ export interface AuthCodeEntry {
 
 declare global {
   var __mcpOAuthCodes: Map<string, AuthCodeEntry> | undefined;
+  var __mcpOAuthClients: Map<string, string[]> | undefined;
 }
 
 const codeStore = global.__mcpOAuthCodes || new Map<string, AuthCodeEntry>();
+const clientRedirectStore =
+  global.__mcpOAuthClients || new Map<string, string[]>();
 if (process.env.NODE_ENV !== "production") {
   global.__mcpOAuthCodes = codeStore;
+  global.__mcpOAuthClients = clientRedirectStore;
+}
+
+export function registerClientRedirectUris(
+  clientId: string,
+  redirectUris: string[],
+): void {
+  const cleaned = (Array.isArray(redirectUris) ? redirectUris : [])
+    .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+    .map((u) => u.trim());
+  if (cleaned.length > 0) {
+    clientRedirectStore.set(clientId, cleaned);
+  }
+}
+
+export function getRegisteredRedirectUris(clientId: string): string[] {
+  return clientRedirectStore.get(clientId) || [];
 }
 
 export function createAuthorizationCode(params: {

@@ -17,6 +17,7 @@ import {
 } from "@nestjs/common";
 import type { Response } from "express";
 import { ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from "@nestjs/swagger";
+import { Throttle } from "@nestjs/throttler";
 import { ZodValidationPipe } from "nestjs-zod";
 import { AdminApiKeyGuard } from "../../common/guards/admin-api-key.guard";
 import { RecipeAiService } from "../recipes/recipe-ai.service";
@@ -198,6 +199,7 @@ export class IngredientsController {
   }
 
   @Post("match")
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Get best semantic match for raw ingredient string" })
   async getBestIngredientMatch(
@@ -208,6 +210,7 @@ export class IngredientsController {
   }
 
   @Get("vector")
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Direct vector search for ingredients" })
   async searchIngredientsVector(

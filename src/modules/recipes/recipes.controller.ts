@@ -9,6 +9,7 @@ import {
   UsePipes,
 } from "@nestjs/common";
 import { ApiOperation, ApiResponse, ApiTags } from "@nestjs/swagger";
+import { Throttle } from "@nestjs/throttler";
 import { ZodValidationPipe } from "nestjs-zod";
 import {
   type ParseAndPriceRequest,
@@ -82,6 +83,7 @@ export class RecipesController {
   }
 
   @Post("parse-and-price")
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @Header("Content-Type", "application/ld+json; charset=utf-8")
   @ApiOperation({
