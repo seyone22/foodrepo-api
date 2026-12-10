@@ -170,7 +170,7 @@ export class KeellsFetcher extends SupermarketFetcher {
         : null;
 
     return {
-      name: item.name,
+      name: String(item.name || "").replace(/\s+/g, " ").trim(),
       brand: raw.brandDetail?.brandName || "",
       sourceId: this.sourceId,
       unit: item.uom || "unit",

@@ -184,8 +184,22 @@ export class GlomarkFetcher extends SupermarketFetcher {
             const rawSlug = slugMatch[1];
             const productId = slugMatch[2];
 
-            const title = rawSlug
+            // Iteratively decode single- or double-URL-encoded slugs (e.g. %2528250g%2529 -> (250g))
+            let decodedSlug = rawSlug;
+            for (let i = 0; i < 3; i++) {
+              try {
+                const next = decodeURIComponent(decodedSlug);
+                if (next === decodedSlug) break;
+                decodedSlug = next;
+              } catch {
+                break;
+              }
+            }
+
+            const title = decodedSlug
               .replace(/-/g, " ")
+              .replace(/\s+/g, " ")
+              .trim()
               .replace(/\b\w/g, (l) => l.toUpperCase());
 
             const priceText = priceMatch[0];
@@ -217,19 +231,21 @@ export class GlomarkFetcher extends SupermarketFetcher {
 
     let price = normalizePrice(raw.priceText);
     const mrp = raw.mrpText ? normalizePrice(raw.mrpText) : null;
-    const { quantity, unit } = normalizeQuantityUnit(raw.title);
+    let { quantity, unit } = normalizeQuantityUnit(raw.title);
 
     // Glomark bulk loose items (e.g. Sugar Brown Bulk, Sugar White Bulk, Rice Bulk)
-    // display prices per 100g on their web storefront (price < 60 LKR with unit defaulted to kg).
-    // Normalize to 1kg basis to match supermarket packaging standards.
+    // display prices per 100g on their web storefront (price < 60 LKR with no weight in title).
+    // Normalize to 1kg (1000g) basis to match supermarket packaging standards.
     if (
       raw.title?.toLowerCase().includes("bulk") &&
       price > 0 &&
       price < 60 &&
-      unit === "kg" &&
+      (unit === "kg" || unit === "unit") &&
       quantity === 1
     ) {
       price = price * 10;
+      quantity = 1000;
+      unit = "g";
     }
 
     const fullUrl = raw.url

@@ -6,6 +6,32 @@ export interface NormalizedQtyUnit {
 }
 
 /**
+ * Decodes single- or double-URL-encoded sequences (e.g. %2528250g%2529 -> (250g))
+ * and collapses excessive whitespace so quantity regexes never glue encoded digits onto weights.
+ */
+export function sanitizeProductName(rawName: string): string {
+  let cleaned = String(rawName || "");
+  for (let i = 0; i < 3; i++) {
+    if (!/%[0-9a-fA-F]{2}/.test(cleaned)) break;
+    try {
+      const decoded = decodeURIComponent(cleaned);
+      if (decoded === cleaned) break;
+      cleaned = decoded;
+    } catch {
+      // Handle partial/malformed percent-encoding by decoding common sequences safely
+      const partial = cleaned
+        .replace(/%25/g, "%")
+        .replace(/%28/gi, "(")
+        .replace(/%29/gi, ")")
+        .replace(/%20/gi, " ");
+      if (partial === cleaned) break;
+      cleaned = partial;
+    }
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
+/**
  * Extracts meaningful quantity and unit from raw supermarket product data.
  * Handles broken feeds like Keells: "NO" units, missing units, 0.4 KG, quantities in name, and multi-packs.
  * Supports store-specific structured metadata such as Cargills UnitSize and UOM.
@@ -26,7 +52,7 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
     );
   }
 
-  const name = nameStr.toLowerCase();
+  const name = sanitizeProductName(nameStr).toLowerCase();
 
   // Dedicated normalization for whole poultry eggs (loose & multi-packs)
   const isNonWholeEggProduct =
@@ -81,7 +107,7 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
 
   // Handle multi-packs in title, e.g., "2x400g", "6 pack of 330ml"
   const multiPackMatch = name.match(
-    /(\d+)\s*[xX*]\s*(\d+(?:\.\d+)?)\s*(g|kg|ml|l)/i,
+    /(?<![\d.])(\d+)\s*[xX*]\s*(\d+(?:\.\d+)?)\s*(g|kg|ml|l)\b/i,
   );
   if (multiPackMatch) {
     const packCount = parseFloat(multiPackMatch[1]);
@@ -112,9 +138,9 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
     return { quantity, unit };
   }
 
-  // Handle reverse multi-packs in title, e.g., "6G*25S", "2g*20 tea bags", "100g x 4"
+  // Handle reverse multi-packs in title, e.g., "6G*25S", "2g*20 tea bags", "100g x 4", "2gx25"
   const reverseMultiPackMatch = name.match(
-    /(\d+(?:\.\d+)?)\s*(g|kg|ml|l)\s*[xX*]\s*(\d+)(?:\s*(?:'s|s|pcs?|pkts?|bags?|sachets?))?\b/i,
+    /(?<![\d.])(\d+(?:\.\d+)?)\s*(g|kg|ml|l)\s*[xX*]\s*(\d+)(?:\s*(?:'s|s|pcs?|pkts?|bags?|sachets?))?\b/i,
   );
   if (reverseMultiPackMatch) {
     const packQty = parseFloat(reverseMultiPackMatch[1]);
@@ -147,44 +173,60 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
 
   // Handle simple explicit quantity in name, e.g., "400g", "1kg", "500ml"
   const qtyMatch = name.match(
-    /(\d+(?:\.\d+)?)\s*(g|kg|ml|l|ltrs?|pack|pcs|piece|bottle|bag)/i,
+    /(?<![\d.])(\d+(?:\.\d+)?)\s*(g|kg|ml|l|ltrs?|pack|pcs|piece|bottle|bag)\b/i,
   );
   if (qtyMatch) {
     const parsedQty = parseFloat(qtyMatch[1]);
     const parsedUnit = qtyMatch[2].toLowerCase();
 
-    switch (parsedUnit) {
-      case "g":
-        quantity = parsedQty;
-        unit = "g";
-        break;
-      case "kg":
-        quantity = parsedQty * 1000;
-        unit = "g";
-        break;
-      case "ml":
-        quantity = parsedQty;
-        unit = "ml";
-        break;
-      case "l":
-      case "ltr":
-      case "ltrs":
-        quantity = parsedQty * 1000;
-        unit = "ml";
-        break;
-      case "pack":
-      case "pcs":
-      case "piece":
-      case "bottle":
-      case "bag":
-        quantity = parsedQty;
-        unit = "unit";
-        break;
-      default:
-        quantity = parsedQty;
-        unit = parsedUnit;
+    // Guard against truncated multi-bag/sachet titles (e.g. Keells "Bag Box 1.5G*" or "Tea Bags 2g")
+    // where only a single-sachet weight (< 5g) survived truncation and the bag count was cut off.
+    const isTruncatedSachetBox =
+      parsedUnit === "g" &&
+      parsedQty < 5 &&
+      (/\b(?:bags?|sachets?|box|pkts?)\b/i.test(name) ||
+        /\d+(?:\.\d+)?\s*g\s*[*xX]\s*$/i.test(name));
+
+    if (!isTruncatedSachetBox) {
+      switch (parsedUnit) {
+        case "g":
+          quantity = parsedQty;
+          unit = "g";
+          break;
+        case "kg":
+          quantity = parsedQty * 1000;
+          unit = "g";
+          break;
+        case "ml":
+          quantity = parsedQty;
+          unit = "ml";
+          break;
+        case "l":
+        case "ltr":
+        case "ltrs":
+          quantity = parsedQty * 1000;
+          unit = "ml";
+          break;
+        case "pack":
+        case "pcs":
+        case "piece":
+        case "bottle":
+        case "bag":
+          quantity = parsedQty;
+          unit = "unit";
+          break;
+        default:
+          quantity = parsedQty;
+          unit = parsedUnit;
+      }
+      return { quantity, unit };
     }
-    return { quantity, unit };
+  }
+
+  // General count-only packs like "2's", "6's", "25's" (only after weight/volume checks)
+  const countPackMatch = name.match(/(?<![\d.])(\d+)\s*'s\b/i);
+  if (countPackMatch) {
+    return { quantity: parseInt(countPackMatch[1], 10), unit: "unit" };
   }
 
   // Structured store metadata check (e.g. Cargills UnitSize and UOM)
@@ -268,10 +310,10 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
     unit = "unit";
   }
 
-  // Fallback for completely missing or empty unit
+  // Fallback for completely missing or empty unit: treat as 1 unit rather than fabricating 1 kg
   if (!unit || unit === "") {
-    unit = "kg";
-    quantity = quantity * 1;
+    unit = "unit";
+    quantity = quantity || 1;
   }
 
   return { quantity, unit };
