@@ -1795,6 +1795,7 @@ Use valid JSON only.`;
       id: string;
       name: string;
       slug: string;
+      imageUrl: string | null;
       productCount: number;
       storeCount: number;
       priceUnit: string;
@@ -1859,7 +1860,8 @@ Use valid JSON only.`;
         SELECT
           i.id,
           i.name,
-          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+          i.image->>'url' AS image_url
         FROM foodrepo.ingredients i
         WHERE lower(trim(i.name)) = ANY(ARRAY[${sql.join(
           stapleNames.map((n) => sql`${n}`),
@@ -1871,6 +1873,7 @@ Use valid JSON only.`;
           si.id AS ingredient_id,
           si.name AS ingredient_name,
           si.slug,
+          si.image_url,
           p.id AS product_id,
           p.name AS product_name,
           p.price AS raw_price,
@@ -1947,6 +1950,7 @@ Use valid JSON only.`;
           ap.ingredient_id,
           ap.ingredient_name,
           ap.slug,
+          ap.image_url,
           ap.norm_unit,
           ap.store_name,
           ap.product_id,
@@ -1974,6 +1978,7 @@ Use valid JSON only.`;
         sb.ingredient_id::text AS id,
         sb.ingredient_name AS name,
         sb.slug,
+        sb.image_url,
         sb.norm_unit AS price_unit,
         it.product_count,
         it.store_count,
@@ -2003,6 +2008,7 @@ Use valid JSON only.`;
         id: string;
         name: string;
         slug: string;
+        imageUrl: string | null;
         priceUnit: string;
         productCount: number;
         storeCount: number;
@@ -2026,6 +2032,7 @@ Use valid JSON only.`;
           id,
           name: String(row.name),
           slug: String(row.slug),
+          imageUrl: row.image_url ? String(row.image_url) : null,
           priceUnit: String(row.price_unit || "kg"),
           productCount: Number(row.product_count || 0),
           storeCount: Number(row.store_count || 0),
@@ -2087,6 +2094,7 @@ Use valid JSON only.`;
           id: entry.id,
           name: entry.name,
           slug: entry.slug,
+          imageUrl: entry.imageUrl,
           priceUnit: entry.priceUnit,
           productCount: entry.productCount,
           storeCount: entry.storeCount,
@@ -2125,6 +2133,8 @@ Use valid JSON only.`;
       productId: string;
       productName: string;
       store: string;
+      imageUrl: string | null;
+      ingredientImageUrl: string | null;
       ingredientId: string | null;
       ingredientName: string | null;
       ingredientSlug: string | null;
@@ -2138,6 +2148,8 @@ Use valid JSON only.`;
       productId: string;
       productName: string;
       store: string;
+      imageUrl: string | null;
+      ingredientImageUrl: string | null;
       ingredientId: string | null;
       ingredientName: string | null;
       ingredientSlug: string | null;
@@ -2151,6 +2163,7 @@ Use valid JSON only.`;
       ingredientId: string;
       ingredientName: string;
       ingredientSlug: string;
+      imageUrl: string | null;
       storeCount: number;
       cheapestStore: string;
       cheapestPrice: number;
@@ -2183,7 +2196,8 @@ Use valid JSON only.`;
           m.product_id,
           i.id AS ingredient_id,
           i.name AS ingredient_name,
-          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS ingredient_slug
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS ingredient_slug,
+          i.image->>'url' AS ingredient_image_url
         FROM foodrepo.mappings m
         JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
         WHERE m.matched_ingredients IS NOT NULL AND array_length(m.matched_ingredients, 1) > 0
@@ -2191,10 +2205,12 @@ Use valid JSON only.`;
       SELECT
         p.id::text AS product_id,
         p.name AS product_name,
+        p.url AS product_image_url,
         ps.name AS store,
         pi.ingredient_id::text AS ingredient_id,
         pi.ingredient_name,
         pi.ingredient_slug,
+        pi.ingredient_image_url,
         p.price AS current_price,
         pp.prev_price AS previous_price,
         ROUND((((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) * 100)::numeric, 1) AS pct_change,
@@ -2217,19 +2233,34 @@ Use valid JSON only.`;
         : ((moversResult as { rows?: unknown[] }).rows ?? [])
     ) as Array<Record<string, unknown>>;
 
-    const mapMover = (r: Record<string, unknown>) => ({
-      productId: String(r.product_id),
-      productName: String(r.product_name),
-      store: String(r.store),
-      ingredientId: r.ingredient_id ? String(r.ingredient_id) : null,
-      ingredientName: r.ingredient_name ? String(r.ingredient_name) : null,
-      ingredientSlug: r.ingredient_slug ? String(r.ingredient_slug) : null,
-      currentPrice: Number(r.current_price),
-      previousPrice: Number(r.previous_price),
-      pctChange: Number(r.pct_change),
-      unit: r.unit ? String(r.unit) : null,
-      quantity: r.quantity != null ? Number(r.quantity) : null,
-    });
+    const formatProductImage = (rawUrl: unknown): string | null => {
+      if (!rawUrl || typeof rawUrl !== "string") return null;
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return null;
+      if (trimmed.startsWith("/")) return `https://cargillsonline.com${trimmed}`;
+      if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      return null;
+    };
+
+    const mapMover = (r: Record<string, unknown>) => {
+      const productImg = formatProductImage(r.product_image_url);
+      const ingImg = r.ingredient_image_url ? String(r.ingredient_image_url) : null;
+      return {
+        productId: String(r.product_id),
+        productName: String(r.product_name),
+        store: String(r.store),
+        imageUrl: productImg ?? ingImg,
+        ingredientImageUrl: ingImg,
+        ingredientId: r.ingredient_id ? String(r.ingredient_id) : null,
+        ingredientName: r.ingredient_name ? String(r.ingredient_name) : null,
+        ingredientSlug: r.ingredient_slug ? String(r.ingredient_slug) : null,
+        currentPrice: Number(r.current_price),
+        previousPrice: Number(r.previous_price),
+        pctChange: Number(r.pct_change),
+        unit: r.unit ? String(r.unit) : null,
+        quantity: r.quantity != null ? Number(r.quantity) : null,
+      };
+    };
 
     // Cap at max 2 SKUs per canonical ingredient so a single chain promo (e.g. 12 water bottles) doesn't crowd the list
     const diversifyByIngredient = <T extends { ingredientId: string | null }>(
@@ -2275,6 +2306,7 @@ Use valid JSON only.`;
         ingredientId: item.id,
         ingredientName: item.name,
         ingredientSlug: item.slug,
+        imageUrl: item.imageUrl,
         storeCount: item.storeCount,
         cheapestStore: item.cheapestStore,
         cheapestPrice: item.cheapestPrice,
