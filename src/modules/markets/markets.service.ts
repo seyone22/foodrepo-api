@@ -266,12 +266,13 @@ export class MarketsService {
       baseConditions.push(eq(markets.slug, query.marketSlug));
     }
 
-    // 1. Latest observation per (market, tradeType, source) — strictly within last 45 days
-    // so archived historical WFP markets (e.g. 2020/2023) never mix with live current prices.
-    const latestCutoffDate = new Date(Date.now() - 45 * 86_400_000)
+    // 1. Latest LIVE observation per (market, tradeType, source):
+    // Exclude monthly historical archives (e.g. WFP HDX) completely from live comparison,
+    // and only pull observations from the last 14 days so stale prices never appear.
+    const latestCutoffDate = new Date(Date.now() - 14 * 86_400_000)
       .toISOString()
       .slice(0, 10);
-    const latestRows = await db
+    const rawLatestRows = await db
       .selectDistinctOn(
         [marketPrices.marketId, marketPrices.tradeType, marketPrices.sourceId],
         {
@@ -304,13 +305,33 @@ export class MarketsService {
       .from(marketPrices)
       .innerJoin(markets, eq(markets.id, marketPrices.marketId))
       .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
-      .where(and(...baseConditions, gte(marketPrices.priceDate, latestCutoffDate)))
+      .where(
+        and(
+          ...baseConditions,
+          gte(marketPrices.priceDate, latestCutoffDate),
+          sql`${marketPrices.periodType} <> 'monthly'`,
+          sql`${priceSources.name} <> 'WFP HDX Sri Lanka'`,
+        ),
+      )
       .orderBy(
         marketPrices.marketId,
         marketPrices.tradeType,
         marketPrices.sourceId,
         desc(marketPrices.priceDate),
       );
+
+    // Strictly align daily rows to the latest active session (within 2 days of newestDate),
+    // and weekly bulletins (DCS) within 10 days — never compare a month-old price to today.
+    const newestDateRaw = rawLatestRows.reduce<string | null>(
+      (max, r) => (!max || r.priceDate > max ? r.priceDate : max),
+      null,
+    );
+    const newestMs = newestDateRaw ? new Date(newestDateRaw).getTime() : Date.now();
+    const latestRows = rawLatestRows.filter((r) => {
+      const rowMs = new Date(r.priceDate).getTime();
+      const maxAgeDays = r.periodType === "weekly" ? 10 : 2;
+      return newestMs - rowMs <= maxAgeDays * 86_400_000;
+    });
 
     // Sort latest by recency descending
     latestRows.sort((a, b) => (b.priceDate > a.priceDate ? 1 : -1));
