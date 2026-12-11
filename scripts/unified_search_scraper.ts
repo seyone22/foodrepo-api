@@ -3,6 +3,7 @@ dotenv.config({ path: ".env.local" });
 
 import { db } from "@/utils/db";
 import { products, priceHistories, stockHistories } from "@/utils/schema";
+import { sql } from "drizzle-orm";
 import { normalizeQuantityUnit } from "@/utils/normalizeQtyUtil";
 
 import { CargillsFetcher } from "@/services/cargillsFetcher";
@@ -76,7 +77,30 @@ async function refreshProductsByTerm(searchTerm: string) {
           })
           .onConflictDoUpdate({
             target: [products.externalId, products.sourceId],
-            set: { ...scraped, updatedAt: new Date() },
+            set: {
+              ...scraped,
+              unit: sql`CASE
+                WHEN ${products.unit} IS NULL OR trim(${products.unit}) = ''
+                  THEN excluded.unit
+                WHEN lower(trim(${products.unit})) IN ('unit', 'each', 'pcs', 'pc', 'ea')
+                  AND coalesce(${products.quantity}, 1) = 1
+                  AND excluded.unit IS NOT NULL
+                  AND lower(trim(excluded.unit)) NOT IN ('', 'unit', 'each', 'pcs', 'pc', 'ea')
+                  THEN excluded.unit
+                ELSE ${products.unit}
+              END`,
+              quantity: sql`CASE
+                WHEN ${products.unit} IS NULL OR trim(${products.unit}) = '' OR coalesce(${products.quantity}, 0) <= 0
+                  THEN excluded.quantity
+                WHEN lower(trim(${products.unit})) IN ('unit', 'each', 'pcs', 'pc', 'ea')
+                  AND coalesce(${products.quantity}, 1) = 1
+                  AND excluded.unit IS NOT NULL
+                  AND lower(trim(excluded.unit)) NOT IN ('', 'unit', 'each', 'pcs', 'pc', 'ea')
+                  THEN excluded.quantity
+                ELSE ${products.quantity}
+              END`,
+              updatedAt: new Date(),
+            },
           })
           .returning({ id: products.id });
 

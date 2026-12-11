@@ -157,8 +157,28 @@ async function processAndUpsert(
           set: {
             name: sql`excluded.name`,
             brand: sql`excluded.brand`,
-            unit: sql`excluded.unit`,
-            quantity: sql`excluded.quantity`,
+            // Preserve manually audited unit & quantity; only overwrite if existing is missing
+            // or an unparsed 1unit placeholder being upgraded to a real weight/volume/multipack.
+            unit: sql`CASE
+              WHEN ${products.unit} IS NULL OR trim(${products.unit}) = ''
+                THEN excluded.unit
+              WHEN lower(trim(${products.unit})) IN ('unit', 'each', 'pcs', 'pc', 'ea')
+                AND coalesce(${products.quantity}, 1) = 1
+                AND excluded.unit IS NOT NULL
+                AND lower(trim(excluded.unit)) NOT IN ('', 'unit', 'each', 'pcs', 'pc', 'ea')
+                THEN excluded.unit
+              ELSE ${products.unit}
+            END`,
+            quantity: sql`CASE
+              WHEN ${products.unit} IS NULL OR trim(${products.unit}) = '' OR coalesce(${products.quantity}, 0) <= 0
+                THEN excluded.quantity
+              WHEN lower(trim(${products.unit})) IN ('unit', 'each', 'pcs', 'pc', 'ea')
+                AND coalesce(${products.quantity}, 1) = 1
+                AND excluded.unit IS NOT NULL
+                AND lower(trim(excluded.unit)) NOT IN ('', 'unit', 'each', 'pcs', 'pc', 'ea')
+                THEN excluded.quantity
+              ELSE ${products.quantity}
+            END`,
             price: sql`excluded.price`,
             mrp: sql`excluded.mrp`,
             currency: sql`excluded.currency`,
