@@ -29,6 +29,18 @@ export class MarketsController {
     return this.marketsService.listMarkets(query);
   }
 
+  @Get("district-heatmap")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Get 25-district Sri Lanka food price heatmap and live DEC pins",
+    description:
+      "Returns latest nationwide 25-district retail prices for core household staples, a composite 25-district basket index, and active Economic Centre / wholesale hub coordinates.",
+  })
+  @ApiResponse({ status: 200, description: "District heatmap payload." })
+  async getDistrictHeatmap() {
+    return this.marketsService.getDistrictHeatmap();
+  }
+
   @Get(":slugOrId/prices")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({

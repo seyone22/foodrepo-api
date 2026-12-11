@@ -598,6 +598,230 @@ export class MarketsService {
     };
   }
 
+  async getDistrictHeatmap() {
+    const HEATMAP_ITEMS: Array<{ key: string; label: string; unit: string }> = [
+      { key: "basket", label: "25-District Basket Index", unit: "Index (100 = avg)" },
+      { key: "carrot", label: "Carrot", unit: "LKR/kg" },
+      { key: "bean", label: "Beans", unit: "LKR/kg" },
+      { key: "tomato", label: "Tomato", unit: "LKR/kg" },
+      { key: "cabbage", label: "Cabbage", unit: "LKR/kg" },
+      { key: "coconut", label: "Coconut", unit: "LKR/nut" },
+      { key: "rice", label: "Rice", unit: "LKR/kg" },
+      { key: "onion", label: "Red Onion", unit: "LKR/kg" },
+      { key: "potato", label: "Potato", unit: "LKR/kg" },
+      { key: "fish", label: "Fish", unit: "LKR/kg" },
+      { key: "meat", label: "Chicken / Meat", unit: "LKR/kg" },
+      { key: "egg", label: "Egg", unit: "LKR/each" },
+      { key: "banana", label: "Banana", unit: "LKR/kg" },
+    ];
+
+    const DISTRICT_OVERRIDES: Record<string, string> = {
+      moneragala: "Monaragala District",
+      mullattivu: "Mullaitivu District",
+      mullaitivu: "Mullaitivu District",
+      rathnapura: "Ratnapura District",
+      ratnapura: "Ratnapura District",
+      nuwaraeliya: "Nuwara Eliya District",
+    };
+
+    const toGeoDistrictName = (rawDistrict: string): string => {
+      const cleaned = rawDistrict.replace(/\s+District$/i, "").trim();
+      const key = cleaned.toLowerCase().replace(/[^a-z]/g, "");
+      if (DISTRICT_OVERRIDES[key]) return DISTRICT_OVERRIDES[key];
+      return `${cleaned} District`;
+    };
+
+    // 1. Fetch latest nationwide (>=20 districts) retail snapshot per staple
+    const stapleKeys = HEATMAP_ITEMS.filter((i) => i.key !== "basket").map(
+      (i) => i.key,
+    );
+
+    const districtRowsResult = await db.execute(sql`
+      WITH date_coverage AS (
+        SELECT
+          LOWER(i.name) AS ing_key,
+          mp.price_date,
+          COUNT(DISTINCT m.district) AS dist_cnt
+        FROM foodrepo.market_prices mp
+        JOIN foodrepo.markets m ON m.id = mp.market_id
+        JOIN foodrepo.ingredients i ON i.id = mp.ingredient_id
+        WHERE mp.trade_type = 'retail'
+          AND m.district IS NOT NULL
+          AND mp.price_avg IS NOT NULL
+          AND mp.price_avg > 0
+          AND LOWER(i.name) IN (${sql.join(
+            stapleKeys.map((k) => sql`${k}`),
+            sql`, `,
+          )})
+        GROUP BY LOWER(i.name), mp.price_date
+        HAVING COUNT(DISTINCT m.district) >= 20
+      ),
+      latest_full_date AS (
+        SELECT ing_key, MAX(price_date) AS target_date
+        FROM date_coverage
+        GROUP BY ing_key
+      )
+      SELECT
+        lfd.ing_key,
+        m.district,
+        ROUND(AVG(mp.price_avg)::numeric, 1)::float8 AS avg_price,
+        lfd.target_date::text AS as_of
+      FROM latest_full_date lfd
+      JOIN foodrepo.ingredients i ON LOWER(i.name) = lfd.ing_key
+      JOIN foodrepo.market_prices mp
+        ON mp.ingredient_id = i.id
+       AND mp.price_date = lfd.target_date
+       AND mp.trade_type = 'retail'
+       AND mp.price_avg IS NOT NULL
+       AND mp.price_avg > 0
+      JOIN foodrepo.markets m
+        ON m.id = mp.market_id
+       AND m.district IS NOT NULL
+      GROUP BY lfd.ing_key, m.district, lfd.target_date
+      ORDER BY lfd.ing_key, m.district
+    `);
+
+    const districtRows = (
+      Array.isArray(districtRowsResult)
+        ? districtRowsResult
+        : (districtRowsResult as any)?.rows ?? []
+    ) as Array<{
+      ing_key: string;
+      district: string;
+      avg_price: number;
+      as_of: string;
+    }>;
+
+    const byKey: Record<
+      string,
+      Array<{ name: string; shortName: string; value: number; asOf: string }>
+    > = {};
+    const basketRatios: Record<string, { sum: number; count: number; asOf: string }> = {};
+
+    const groupedRaw: Record<string, typeof districtRows> = {};
+    for (const r of districtRows) {
+      if (!groupedRaw[r.ing_key]) groupedRaw[r.ing_key] = [];
+      groupedRaw[r.ing_key].push(r);
+    }
+
+    let latestSnapshotDate: string | null = null;
+
+    for (const [key, rows] of Object.entries(groupedRaw)) {
+      // Deduplicate by normalized geoName in case two spellings exist
+      const byGeo = new Map<string, { sum: number; cnt: number; asOf: string }>();
+      for (const r of rows) {
+        const geoName = toGeoDistrictName(r.district);
+        const cur = byGeo.get(geoName) || { sum: 0, cnt: 0, asOf: r.as_of };
+        cur.sum += Number(r.avg_price);
+        cur.cnt += 1;
+        if (r.as_of > cur.asOf) cur.asOf = r.as_of;
+        byGeo.set(geoName, cur);
+        if (!latestSnapshotDate || r.as_of > latestSnapshotDate) {
+          latestSnapshotDate = r.as_of;
+        }
+      }
+
+      const entries = Array.from(byGeo.entries()).map(([geoName, agg]) => ({
+        name: geoName,
+        shortName: geoName.replace(/\s+District$/i, ""),
+        value: Number((agg.sum / agg.cnt).toFixed(1)),
+        asOf: agg.asOf,
+      }));
+
+      if (entries.length === 0) continue;
+      byKey[key] = entries;
+
+      const avg = entries.reduce((s, e) => s + e.value, 0) / entries.length;
+      if (avg > 0) {
+        for (const e of entries) {
+          if (!basketRatios[e.name]) {
+            basketRatios[e.name] = { sum: 0, count: 0, asOf: e.asOf };
+          }
+          basketRatios[e.name].sum += (e.value / avg) * 100;
+          basketRatios[e.name].count += 1;
+          if (e.asOf > basketRatios[e.name].asOf) {
+            basketRatios[e.name].asOf = e.asOf;
+          }
+        }
+      }
+    }
+
+    byKey.basket = Object.entries(basketRatios).map(([geoName, agg]) => ({
+      name: geoName,
+      shortName: geoName.replace(/\s+District$/i, ""),
+      value: Number((agg.sum / agg.count).toFixed(1)),
+      asOf: agg.asOf,
+    }));
+
+    // 2. Fetch live DEC & wholesale hub pins with coordinates and latest item counts
+    const decRowsResult = await db.execute(sql`
+      WITH latest_market_date AS (
+        SELECT market_id, MAX(price_date) AS latest_date
+        FROM foodrepo.market_prices
+        WHERE price_avg IS NOT NULL AND price_avg > 0
+        GROUP BY market_id
+      )
+      SELECT
+        m.slug,
+        m.name AS full_name,
+        m.district,
+        m.latitude::float8 AS lat,
+        m.longitude::float8 AS lng,
+        lmd.latest_date::text AS latest_date,
+        COUNT(DISTINCT mp.ingredient_id)::int AS item_count
+      FROM foodrepo.markets m
+      JOIN latest_market_date lmd ON lmd.market_id = m.id
+      JOIN foodrepo.market_prices mp
+        ON mp.market_id = m.id
+       AND mp.price_date = lmd.latest_date
+      WHERE m.is_active = true
+        AND m.market_type IN ('economic_centre', 'wholesale_hub')
+        AND m.latitude IS NOT NULL
+        AND m.longitude IS NOT NULL
+        AND m.slug NOT LIKE 'wfp-%'
+      GROUP BY m.slug, m.name, m.district, m.latitude, m.longitude, lmd.latest_date
+      ORDER BY item_count DESC
+      LIMIT 15
+    `);
+
+    const decRows = (
+      Array.isArray(decRowsResult)
+        ? decRowsResult
+        : (decRowsResult as any)?.rows ?? []
+    ) as Array<{
+      slug: string;
+      full_name: string;
+      district: string | null;
+      lat: number;
+      lng: number;
+      latest_date: string;
+      item_count: number;
+    }>;
+
+    const decs = decRows.map((d) => ({
+      slug: d.slug,
+      name: d.full_name
+        .replace(/ Dedicated Economic Centre$/i, "")
+        .replace(/ Economic Centre$/i, "")
+        .replace(/ Wholesale Market$/i, "")
+        .replace(/ Central Market$/i, "")
+        .replace(/ Manning Market$/i, ""),
+      fullName: d.full_name,
+      district: d.district || "Sri Lanka",
+      lat: Number(d.lat),
+      lng: Number(d.lng),
+      date: d.latest_date,
+      count: Number(d.item_count),
+    }));
+
+    return {
+      asOf: latestSnapshotDate,
+      items: HEATMAP_ITEMS.filter((i) => (byKey[i.key]?.length ?? 0) > 0),
+      heatmap: byKey,
+      decs,
+    };
+  }
+
   private async findMarketBySlugOrId(slugOrId: string) {
     const [row] = UUID_REGEX.test(slugOrId)
       ? await db
