@@ -2260,6 +2260,281 @@ Use valid JSON only.`;
       spreads,
     };
   }
+
+  /**
+   * "Rupees per 100g of Protein" League Table.
+   * Joins foodrepo.usda_foods with live DCS Colombo Weekly Retail & 5-chain Supermarket medians.
+   */
+  async getProteinIndex(): Promise<{
+    updatedAt: string;
+    items: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      category: "Plant" | "Animal" | "Dairy";
+      proteinPer100g: number;
+      caloriesPer100g: number | null;
+      openMarketPricePerKg: number | null;
+      supermarketPricePerKg: number | null;
+      supermarketSkuCount: number;
+      bestPricePerKg: number;
+      bestChannel: "Open Market (DCS)" | "Supermarket";
+      lkrPer100gProtein: number;
+      lkrPer1000Kcal: number | null;
+      note: string | null;
+    }>;
+  }> {
+    // Exclude spices/seasonings that happen to have >10g protein per 100g dry weight
+    const excludedSpices = [
+      "chili powder",
+      "chilli powder",
+      "black pepper",
+      "pepper",
+      "mustard",
+      "mustard seed",
+      "cumin",
+      "cumin seed",
+      "coriander",
+      "coriander seed",
+      "fenugreek",
+      "fennel",
+      "garlic",
+      "ginger",
+      "turmeric",
+      "cinnamon",
+      "cardamom",
+      "clove",
+      "nutmeg",
+      "curry powder",
+      "curry leaves",
+      "tea",
+      "coffee",
+      "cocoa powder",
+      "wheat flour",
+      "flour",
+      "all-purpose flour",
+      "bread",
+      "noodle",
+      "pasta",
+      "oats",
+      "oat",
+      "biscuit",
+      "cracker",
+    ];
+
+    const result = await db.execute(sql`
+      WITH latest_dcs AS (
+        SELECT
+          mp.ingredient_id,
+          CASE
+            WHEN lower(trim(max(mp.unit))) IN ('each', 'unit', 'egg', 'pcs') AND lower(trim(i.name)) = 'egg'
+              THEN avg(mp.normalized_price) * (1000.0 / 55.0)
+            WHEN lower(trim(max(mp.unit))) LIKE '%kg%'
+              THEN avg(mp.normalized_price)
+            ELSE NULL
+          END AS dcs_price_kg
+        FROM foodrepo.market_prices mp
+        JOIN foodrepo.price_sources ps ON ps.id = mp.source_id
+        JOIN foodrepo.ingredients i ON i.id = mp.ingredient_id
+        WHERE ps.name = 'DCS Colombo Weekly Retail'
+          AND mp.price_date >= NOW() - INTERVAL '45 days'
+          AND mp.normalized_price > 0
+        GROUP BY mp.ingredient_id, i.name
+      ),
+      sm_norm AS (
+        SELECT
+          m.matched_ingredients[1] AS ingredient_id,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('kg', 'kgs', 'kilogram') AND p.quantity >= 0.2 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('g', 'gm', 'gms', 'gram', 'grams') AND p.quantity >= 50 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc', 'pack') AND lower(trim(i.name)) = 'egg' AND p.quantity >= 1
+              THEN (p.price / p.quantity) * (1000.0 / 55.0)
+            ELSE NULL
+          END AS price_per_kg
+        FROM foodrepo.products p
+        JOIN foodrepo.mappings m ON m.product_id = p.id
+        JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE ps.channel = 'supermarket'
+          AND array_length(m.matched_ingredients, 1) = 1
+          AND p.price > 0
+          AND p.unit IS NOT NULL
+      ),
+      latest_sm AS (
+        SELECT
+          ingredient_id,
+          percentile_cont(0.5) WITHIN GROUP (ORDER BY price_per_kg) AS sm_median_kg,
+          COUNT(*)::int AS sm_count
+        FROM sm_norm
+        WHERE price_per_kg IS NOT NULL AND price_per_kg > 50 AND price_per_kg < 25000
+        GROUP BY ingredient_id
+      )
+      SELECT
+        i.id::text AS id,
+        i.name AS name,
+        trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+        i.dietary_flags,
+        round(u.protein_g::numeric, 1) AS protein_g,
+        round(u.calories_kcal::numeric, 0) AS calories_kcal,
+        round(d.dcs_price_kg::numeric, 0) AS dcs_price_kg,
+        round(s.sm_median_kg::numeric, 0) AS sm_median_kg,
+        coalesce(s.sm_count, 0)::int AS sm_count
+      FROM foodrepo.ingredients i
+      JOIN foodrepo.usda_foods u ON u.fdc_id = i.fdc_id
+      LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
+      LEFT JOIN latest_sm s ON s.ingredient_id = i.id
+      WHERE u.protein_g >= 10
+        AND lower(trim(i.name)) <> ALL(ARRAY[${sql.join(
+          excludedSpices.map((s) => sql`${s}`),
+          sql`, `,
+        )}])
+        AND (
+          d.dcs_price_kg IS NOT NULL
+          OR (s.sm_median_kg IS NOT NULL AND s.sm_count >= 5 AND lower(trim(i.name)) IN (
+            'soy chunk', 'peanut', 'egg', 'tuna', 'chicken', 'red lentil', 'lentil',
+            'chickpea', 'mung bean', 'milk powder', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'cheese', 'paneer', 'yogurt'
+          ))
+        )
+    `);
+
+    const rows = (
+      Array.isArray(result)
+        ? result
+        : ((result as { rows?: unknown[] }).rows ?? [])
+    ) as Array<Record<string, unknown>>;
+
+    const classifyCategory = (
+      name: string,
+      dietaryFlags: unknown,
+    ): "Plant" | "Animal" | "Dairy" => {
+      const lower = name.toLowerCase();
+      if (
+        lower.includes("milk") ||
+        lower.includes("cheese") ||
+        lower.includes("paneer") ||
+        lower.includes("yogurt") ||
+        lower.includes("curd")
+      ) {
+        return "Dairy";
+      }
+      if (
+        lower.includes("chicken") ||
+        lower.includes("fish") ||
+        lower.includes("tuna") ||
+        lower.includes("mackerel") ||
+        lower.includes("beef") ||
+        lower.includes("mutton") ||
+        lower.includes("pork") ||
+        lower.includes("egg") ||
+        lower.includes("prawn") ||
+        lower.includes("shrimp") ||
+        lower.includes("sprat") ||
+        lower.includes("anchovy") ||
+        lower.includes("sardine") ||
+        lower.includes("meat")
+      ) {
+        return "Animal";
+      }
+      const flags = Array.isArray(dietaryFlags)
+        ? dietaryFlags.map((f) => String(f).toLowerCase())
+        : [];
+      if (flags.includes("vegan")) return "Plant";
+      return "Animal";
+    };
+
+    const getNote = (name: string): string | null => {
+      const lower = name.toLowerCase();
+      if (lower.includes("maldive fish")) {
+        return "Dehydrated fish (high sodium) — typically eaten in small condiment portions rather than as a primary serving.";
+      }
+      if (lower === "egg") {
+        return "Normalized using a standard ~55g Sri Lankan egg (~6.1g protein per egg).";
+      }
+      if (lower.includes("soy chunk") || lower.includes("soya")) {
+        return "Dry weight (TVP / Soya Meat) — expands ~3x when rehydrated; complete plant protein.";
+      }
+      if (
+        lower.includes("lentil") ||
+        lower.includes("dal") ||
+        lower.includes("dhal") ||
+        lower.includes("chickpea") ||
+        lower.includes("mung")
+      ) {
+        return "Dry weight; pair with rice for a complete amino acid profile.";
+      }
+      return null;
+    };
+
+    const items = rows
+      .map((row) => {
+        const name = String(row.name);
+        const proteinPer100g = Number(row.protein_g);
+        const caloriesPer100g =
+          row.calories_kcal != null && Number(row.calories_kcal) > 0
+            ? Number(row.calories_kcal)
+            : null;
+        const openMarketPricePerKg =
+          row.dcs_price_kg != null && Number(row.dcs_price_kg) > 0
+            ? Number(row.dcs_price_kg)
+            : null;
+        const supermarketPricePerKg =
+          row.sm_median_kg != null && Number(row.sm_median_kg) > 0
+            ? Number(row.sm_median_kg)
+            : null;
+        const supermarketSkuCount = Number(row.sm_count || 0);
+
+        let bestPricePerKg: number;
+        let bestChannel: "Open Market (DCS)" | "Supermarket";
+
+        if (openMarketPricePerKg && supermarketPricePerKg) {
+          if (openMarketPricePerKg <= supermarketPricePerKg) {
+            bestPricePerKg = openMarketPricePerKg;
+            bestChannel = "Open Market (DCS)";
+          } else {
+            bestPricePerKg = supermarketPricePerKg;
+            bestChannel = "Supermarket";
+          }
+        } else if (openMarketPricePerKg) {
+          bestPricePerKg = openMarketPricePerKg;
+          bestChannel = "Open Market (DCS)";
+        } else {
+          bestPricePerKg = supermarketPricePerKg!;
+          bestChannel = "Supermarket";
+        }
+
+        const lkrPer100gProtein = Math.round(
+          (bestPricePerKg / (10.0 * proteinPer100g)) * 100,
+        );
+        const lkrPer1000Kcal =
+          caloriesPer100g && caloriesPer100g > 0
+            ? Math.round((bestPricePerKg / (10.0 * caloriesPer100g)) * 1000)
+            : null;
+
+        return {
+          id: String(row.id),
+          name,
+          slug: String(row.slug),
+          category: classifyCategory(name, row.dietary_flags),
+          proteinPer100g,
+          caloriesPer100g,
+          openMarketPricePerKg,
+          supermarketPricePerKg,
+          supermarketSkuCount,
+          bestPricePerKg,
+          bestChannel,
+          lkrPer100gProtein,
+          lkrPer1000Kcal,
+          note: getNote(name),
+        };
+      })
+      .filter((i) => i.lkrPer100gProtein > 0 && i.lkrPer100gProtein < 5000)
+      .sort((a, b) => a.lkrPer100gProtein - b.lkrPer100gProtein);
+
+    return {
+      updatedAt: new Date().toISOString(),
+      items,
+    };
+  }
 }
 
 function mergeArrays(existing: any[] = [], incoming: any[] = []): string[] {

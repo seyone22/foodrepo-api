@@ -22,6 +22,11 @@ import { ZodValidationPipe } from "nestjs-zod";
 import { AdminApiKeyGuard } from "../../common/guards/admin-api-key.guard";
 import { RecipeAiService } from "../recipes/recipe-ai.service";
 import {
+  IngredientMarketPricesQueryDto,
+  ingredientMarketPricesQuerySchema,
+} from "../markets/dto/markets.dto";
+import { MarketsService } from "../markets/markets.service";
+import {
   BulkIngredientsDto,
   bulkIngredientsSchema,
   ClaimIngredientsDto,
@@ -57,6 +62,7 @@ export class IngredientsController {
   constructor(
     private readonly ingredientsService: IngredientsService,
     private readonly aiService: RecipeAiService,
+    private readonly marketsService: MarketsService,
   ) {}
 
   @Get()
@@ -168,6 +174,21 @@ export class IngredientsController {
     res?.setHeader(
       "Cache-Control",
       "public, s-maxage=1800, stale-while-revalidate=3600",
+    );
+    return data;
+  }
+
+  @Get("protein-index")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      "Rupees per 100g of Protein league table (USDA nutrition x live Sri Lanka retail prices)",
+  })
+  async getProteinIndex(@Res({ passthrough: true }) res?: Response) {
+    const data = await this.ingredientsService.getProteinIndex();
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=3600, stale-while-revalidate=86400",
     );
     return data;
   }
@@ -537,6 +558,24 @@ export class IngredientsController {
       throw new NotFoundException("Ingredient not found");
     }
     return { message: "Deleted", ingredient: deleted };
+  }
+
+  @Get(":id/market-prices")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Get wholesale, open-market retail, farm-gate & Sunday Pola prices for an ingredient",
+    description:
+      "Returns latest Sri Lankan market prices (CBSL, HARTI, Dambulla DEC, DCS Colombo open markets, DEA farm-gate, Sunday Polas), channel summary spreads, and historical time series (2004–present).",
+  })
+  @ApiParam({ name: "id", description: "Canonical ingredient UUID or exact name" })
+  @ApiResponse({ status: 200, description: "Market prices & history for ingredient." })
+  @ApiResponse({ status: 404, description: "Ingredient not found." })
+  async getIngredientMarketPrices(
+    @Param("id") id: string,
+    @Query(new ZodValidationPipe(ingredientMarketPricesQuerySchema))
+    query: IngredientMarketPricesQueryDto,
+  ) {
+    return this.marketsService.getIngredientMarketPrices(id, query);
   }
 
   @Get(":id/price")
