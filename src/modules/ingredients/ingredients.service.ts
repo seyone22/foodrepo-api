@@ -1694,6 +1694,7 @@ Use valid JSON only.`;
       name: string;
       updatedAt: string;
       productCount: number;
+      imageUrl: string | null;
     }>
   > {
     const pricedOnly = options.pricedOnly !== false;
@@ -1715,7 +1716,8 @@ Use valid JSON only.`;
         i.id::text AS id,
         i.name AS name,
         COALESCE(i.updated_at, i.last_modified, i.created_at) AS updated_at,
-        COALESCE(c.product_count, 0)::int AS product_count
+        COALESCE(c.product_count, 0)::int AS product_count,
+        i.image->>'url' AS image_url
       FROM foodrepo.ingredients i
       LEFT JOIN counts c ON c.ingredient_id = i.id
       WHERE (${pricedOnly ? sql`COALESCE(c.product_count, 0) > 0` : sql`TRUE`})
@@ -1735,6 +1737,7 @@ Use valid JSON only.`;
           ? row.updated_at.toISOString()
           : new Date(String(row.updated_at || Date.now())).toISOString(),
       productCount: Number(row.product_count || 0),
+      imageUrl: row.image_url ? String(row.image_url) : null,
     }));
   }
 
