@@ -3081,7 +3081,14 @@ export async function evaluateRecipePricing(
       ) {
         isLooseWeight = true;
         packsNeeded = 1;
-        basketCost = recipeCost;
+        // Enforce a realistic minimum loose-produce checkout weight (100g/ml, or listed pack size if smaller)
+        // so tiny spice/aromatic quantities (e.g. 5g-15g) don't claim a Rs. 2 cashier checkout total.
+        const minCheckoutQty = Math.min(100, productPkgBase.qty);
+        const checkoutQty = Math.max(ingredientReqBase.qty, minCheckoutQty);
+        basketCost =
+          productPkgBase.qty > 0
+            ? (checkoutQty / productPkgBase.qty) * unitPrice
+            : recipeCost;
       }
 
       const storeIdentifier =
