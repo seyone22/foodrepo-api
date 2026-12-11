@@ -141,5 +141,26 @@ describe("normalizeQuantityUnit", () => {
         variants: [{ title: "WT", available: true, price: "15000.00" }],
       }),
     ).toEqual({ quantity: 1, unit: "unit" });
+
+    // Non-WT SPAR branch codes (e.g. KY / 1000, GP / 1000, UP / 250)
+    expect(
+      normalizeQuantityUnit({
+        title: "Mango Vilad",
+        variants: [
+          { title: "WT / 1000", available: false, price: "500.00" },
+          { title: "KY / 1000", available: true, price: "500.00" },
+        ],
+      }),
+    ).toEqual({ quantity: 1000, unit: "g" });
+  });
+
+  it("does not misclassify Pol Mango as a whole coconut", () => {
+    expect(
+      normalizeQuantityUnit({
+        name: "Pol Mango",
+        UnitSize: "1",
+        UOM: "Kg",
+      }),
+    ).toEqual({ quantity: 1000, unit: "g" });
   });
 });

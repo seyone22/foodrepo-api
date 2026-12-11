@@ -84,7 +84,7 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
 
   // Dedicated normalization for whole coconuts (pol, thambili)
   const isNonWholeCoconutProduct =
-    /\b(oil|milk|powder|cream|flour|sugar|treacle|vinegar|water|nectar|aminos|honey|syrup|butter|spread|jaggery|paste|scraped|grated|shredded|desiccated|sambol|chutney|chips?|biscuit|cookie|chocolate|toffee|soap|shampoo|lotion|scrub|conditioner|scraper|shell|charcoal)\b/i.test(
+    /\b(oil|milk|powder|cream|flour|sugar|treacle|vinegar|water|nectar|aminos|honey|syrup|butter|spread|jaggery|paste|scraped|grated|shredded|desiccated|sambol|chutney|chips?|biscuit|cookie|chocolate|toffee|soap|shampoo|lotion|scrub|conditioner|scraper|shell|charcoal|mango|amba|roti|kiri|pani|cake|mellun|mallung)\b/i.test(
       name,
     );
   const isWholeCoconut =
@@ -269,7 +269,8 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
       return { quantity: 1000, unit: "ml" };
     }
 
-    // Structured SPAR Shopify weighted variant check (e.g. variant.title = "WT / 1000", "WT / 500", "WT / 250", "WT / 100")
+    // Structured SPAR Shopify weighted variant check (e.g. variant.title = "WT / 1000", "GP / 1000", "KY / 500", "UP / 250")
+    // SPAR prefixes weighted variants with a 2-3 letter store branch code (WT, GP, KY, KB, MB, NG, SD, TG, UP, GL, PY, KD, KU).
     if (Array.isArray(raw.variants) && raw.variants.length > 0) {
       const activeVariant =
         raw.variants.find((v: any) => v?.available) || raw.variants[0];
@@ -277,7 +278,7 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
         typeof activeVariant?.title === "string"
           ? activeVariant.title.trim()
           : "";
-      const wtMatch = variantTitle.match(/^WT\s*\/\s*(\d+(?:\.\d+)?)$/i);
+      const wtMatch = variantTitle.match(/^[A-Z]{2,3}\s*\/\s*(\d+(?:\.\d+)?)$/);
       if (wtMatch) {
         const wtGrams = parseFloat(wtMatch[1]);
         if (!isNaN(wtGrams) && wtGrams > 0) {
