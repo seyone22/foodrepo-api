@@ -85,6 +85,7 @@ const ingredientColumns = {
   substitutes: ingredients.substitutes,
   pairsWith: ingredients.pairsWith,
   density: ingredients.density,
+  averageUnitWeightG: ingredients.averageUnitWeightG,
   fdcId: ingredients.fdcId,
   reviewStatus: ingredients.reviewStatus,
   reviewReason: ingredients.reviewReason,
@@ -423,7 +424,7 @@ export class IngredientsService {
 
     const ing = await db.query.ingredients.findFirst({
       where: eq(ingredients.id, pgId),
-      columns: { id: true, name: true },
+      columns: { id: true, name: true, averageUnitWeightG: true },
     });
 
     if (!ing) return null;
@@ -433,6 +434,7 @@ export class IngredientsService {
       return {
         ingredient: ing.name,
         ingredientId: ing.id,
+        averageUnitWeightG: ing.averageUnitWeightG ?? null,
         products: [],
         prices: [],
       };
@@ -442,6 +444,7 @@ export class IngredientsService {
       ingredient: ing.name,
       ingredientId: ing.id,
       density: resolution.density ?? 1.0,
+      averageUnitWeightG: ing.averageUnitWeightG ?? null,
       products: resolution.products,
       prices: resolution.products,
       categories: resolution.categories,

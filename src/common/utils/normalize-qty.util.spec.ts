@@ -98,4 +98,48 @@ describe("normalizeQuantityUnit", () => {
       }),
     ).toEqual({ quantity: 100, unit: "unit" });
   });
+
+  it("extracts 1000g for Keells loose-weight items with raw.uom = KG", () => {
+    expect(
+      normalizeQuantityUnit({
+        name: "Papaya",
+        uom: "KG",
+        minQty: 1.5,
+        amount: 210,
+      }),
+    ).toEqual({ quantity: 1000, unit: "g" });
+
+    expect(
+      normalizeQuantityUnit({
+        name: "Shark",
+        uom: "KG",
+        minQty: 0.5,
+        amount: 2850,
+      }),
+    ).toEqual({ quantity: 1000, unit: "g" });
+  });
+
+  it("extracts exact gram weight for SPAR weighted variants (WT / <grams>)", () => {
+    expect(
+      normalizeQuantityUnit({
+        title: "LADIES Fingers",
+        variants: [{ title: "WT / 250", available: true, price: "40.00" }],
+      }),
+    ).toEqual({ quantity: 250, unit: "g" });
+
+    expect(
+      normalizeQuantityUnit({
+        title: "CHICKEN Breast Boneless",
+        variants: [{ title: "WT / 1000", available: true, price: "2450.00" }],
+      }),
+    ).toEqual({ quantity: 1000, unit: "g" });
+
+    // Plain "WT" without gram divisor (e.g. gift hampers) must stay 1 unit
+    expect(
+      normalizeQuantityUnit({
+        title: "Golden Glow, Hamper No 11",
+        variants: [{ title: "WT", available: true, price: "15000.00" }],
+      }),
+    ).toEqual({ quantity: 1, unit: "unit" });
+  });
 });

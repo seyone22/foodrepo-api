@@ -258,6 +258,34 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
       }
     }
 
+    // Structured Keells UOM check (e.g. raw.uom = "KG" for loose-weight produce, meat, fish, and bulk staples)
+    // Keells' item.amount is always quoted per 1 KG when uom === "KG" (minQty is only the cart step size).
+    const rawLowerUom =
+      typeof raw.uom === "string" ? raw.uom.toLowerCase().trim() : "";
+    if (rawLowerUom === "kg") {
+      return { quantity: 1000, unit: "g" };
+    }
+    if (rawLowerUom === "l" || rawLowerUom === "lt") {
+      return { quantity: 1000, unit: "ml" };
+    }
+
+    // Structured SPAR Shopify weighted variant check (e.g. variant.title = "WT / 1000", "WT / 500", "WT / 250", "WT / 100")
+    if (Array.isArray(raw.variants) && raw.variants.length > 0) {
+      const activeVariant =
+        raw.variants.find((v: any) => v?.available) || raw.variants[0];
+      const variantTitle =
+        typeof activeVariant?.title === "string"
+          ? activeVariant.title.trim()
+          : "";
+      const wtMatch = variantTitle.match(/^WT\s*\/\s*(\d+(?:\.\d+)?)$/i);
+      if (wtMatch) {
+        const wtGrams = parseFloat(wtMatch[1]);
+        if (!isNaN(wtGrams) && wtGrams > 0) {
+          return { quantity: wtGrams, unit: "g" };
+        }
+      }
+    }
+
     // Fallback: Check raw.SearchTerm for embedded package size patterns (e.g. ",250g,", "- 500g")
     const searchTerm = raw.SearchTerm || raw.search_terms;
     if (typeof searchTerm === "string" && searchTerm.trim()) {

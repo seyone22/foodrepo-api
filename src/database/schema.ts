@@ -187,6 +187,7 @@ export const ingredients = foodrepo.table("ingredients", {
     .$type<IngredientLink[]>()
     .default([]),
   density: doublePrecision("density"),
+  averageUnitWeightG: real("average_unit_weight_g"),
   reviewStatus: text("review_status"),
   reviewReason: text("review_reason"),
   claimedUntil: timestamp("claimed_until"),
