@@ -1,10 +1,15 @@
 import { Injectable } from "@nestjs/common";
 import { IngredientsService } from "../ingredients/ingredients.service";
+import { MarketsService } from "../markets/markets.service";
+import { createPolaSubmissionSchema } from "../markets/dto/markets.dto";
 import { assertScope, McpAuthContext } from "./mcp-auth.util";
 
 @Injectable()
 export class McpService {
-  constructor(private readonly ingredientsService: IngredientsService) {}
+  constructor(
+    private readonly ingredientsService: IngredientsService,
+    private readonly marketsService: MarketsService,
+  ) {}
 
   getToolsList() {
     return [
@@ -123,6 +128,180 @@ export class McpService {
           },
         },
       },
+      {
+        name: "list_markets",
+        description:
+          "List Sri Lankan physical food markets including Dedicated Economic Centres (Dambulla, Peliyagoda, Narahenpita), wholesale hubs (Pettah, Negombo Fish), municipal markets, and Sunday Polas (Nawala, Kirulapone, Maharagama, Battaramulla, etc.).",
+        annotations: {
+          title: "List Sri Lankan Markets & Sunday Polas",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            type: {
+              type: "string",
+              enum: [
+                "economic_centre",
+                "wholesale_hub",
+                "municipal_market",
+                "sunday_pola",
+                "regional_aggregate",
+                "farm_gate",
+              ],
+              description: "Filter by market category",
+            },
+            district: {
+              type: "string",
+              description: "Filter by Sri Lankan district (e.g. 'Colombo', 'Matale', 'Gampaha')",
+            },
+            search: {
+              type: "string",
+              description: "Keyword search across market name, slug, or city",
+            },
+            limit: {
+              type: "integer",
+              default: 50,
+              description: "Maximum markets to return (max 200)",
+            },
+          },
+        },
+      },
+      {
+        name: "get_market_prices",
+        description:
+          "Fetch the latest (or specific-date) commodity prices at a specific Sri Lankan market (e.g. 'dambulla-dec', 'pettah', 'colombo-district-dcs', 'nawala-sunday-pola').",
+        annotations: {
+          title: "Get Prices at a Market",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["marketSlug"],
+          properties: {
+            marketSlug: {
+              type: "string",
+              description: "Market slug (e.g. 'dambulla-dec', 'pettah', 'colombo-district-dcs') or UUID",
+            },
+            tradeType: {
+              type: "string",
+              enum: ["wholesale", "retail", "farm_gate"],
+              description: "Optional trade tier filter",
+            },
+            date: {
+              type: "string",
+              description: "Optional specific date (YYYY-MM-DD); defaults to latest available date",
+            },
+            search: {
+              type: "string",
+              description: "Filter items by commodity or ingredient name",
+            },
+            limit: {
+              type: "integer",
+              default: 100,
+              description: "Maximum items to return (max 200)",
+            },
+          },
+        },
+      },
+      {
+        name: "get_ingredient_market_prices",
+        description:
+          "Fetch Sri Lankan wholesale, open-market retail (DCS/CBSL/WFP), farm-gate (DEA), and Sunday Pola prices plus multi-year historical time series (2004–present) for a canonical ingredient.",
+        annotations: {
+          title: "Get Ingredient Market & Pola Prices",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: {
+              type: "string",
+              description: "Canonical ingredient UUID or exact ingredient name (e.g. 'carrot', 'goraka', 'giant trevally')",
+            },
+            tradeType: {
+              type: "string",
+              enum: ["wholesale", "retail", "farm_gate"],
+              description: "Filter by trade tier",
+            },
+            marketSlug: {
+              type: "string",
+              description: "Optional market slug filter (e.g. 'dambulla-dec')",
+            },
+            days: {
+              type: "integer",
+              default: 90,
+              description: "Lookback window in days for historical time series (up to 10000 for 20+ years)",
+            },
+            includeHistory: {
+              type: "boolean",
+              default: true,
+              description: "Include historical price points",
+            },
+          },
+        },
+      },
+      {
+        name: "submit_pola_price",
+        description:
+          "Submit a Sunday Pola or local market price observation. Automatically normalizes units to LKR/kg or LKR/unit, compares against the latest official DCS/CBSL retail benchmark, and flags >40% outliers for review.",
+        annotations: {
+          title: "Submit Sunday Pola Price",
+          readOnlyHint: false,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["marketSlug", "rawItemName", "price"],
+          properties: {
+            marketSlug: {
+              type: "string",
+              description: "Target Sunday Pola or market slug (e.g. 'nawala-sunday-pola', 'kirulapone-pola')",
+            },
+            rawItemName: {
+              type: "string",
+              description: "Item name as observed at the stall (e.g. 'Carrot', 'Green Beans', 'Goraka')",
+            },
+            ingredientId: {
+              type: "string",
+              description: "Optional canonical ingredient UUID (auto-resolved if omitted)",
+            },
+            variety: {
+              type: "string",
+              description: "Optional local variety (e.g. 'Nuwara Eliya', 'Ambul')",
+            },
+            price: {
+              type: "number",
+              description: "Observed price in LKR",
+            },
+            quantity: {
+              type: "number",
+              default: 1,
+              description: "Quantity for the observed price (e.g. 500 with unit 'g', or 1 with unit 'kg')",
+            },
+            unit: {
+              type: "string",
+              enum: ["kg", "g", "L", "ml", "each", "bunch", "100_leaves", "100_nuts"],
+              default: "kg",
+              description: "Unit of the observed price",
+            },
+            inputChannel: {
+              type: "string",
+              enum: ["web_form", "whatsapp", "voice_note", "photo_ocr", "field_agent"],
+              default: "web_form",
+              description: "Source channel of the observation",
+            },
+            rawTranscript: {
+              type: "string",
+              description: "Optional note or voice transcript",
+            },
+          },
+        },
+      },
     ];
   }
 
@@ -166,6 +345,44 @@ export class McpService {
         assertScope(auth, "read:ingredients");
         if (!args.query?.trim()) throw new Error("Missing required parameter 'query'");
         return this.ingredientsService.getBestIngredientMatch(args.query.trim());
+      }
+
+      case "list_markets": {
+        assertScope(auth, "read:products");
+        return this.marketsService.listMarkets({
+          type: args.type || undefined,
+          district: args.district || undefined,
+          search: args.search || undefined,
+          limit: Math.min(200, Math.max(1, Number(args.limit) || 50)),
+        });
+      }
+
+      case "get_market_prices": {
+        assertScope(auth, "read:products");
+        if (!args.marketSlug) throw new Error("Missing required parameter 'marketSlug'");
+        return this.marketsService.getMarketPrices(args.marketSlug, {
+          tradeType: args.tradeType || undefined,
+          date: args.date || undefined,
+          search: args.search || undefined,
+          limit: Math.min(200, Math.max(1, Number(args.limit) || 100)),
+        });
+      }
+
+      case "get_ingredient_market_prices": {
+        assertScope(auth, "read:products");
+        if (!args.id) throw new Error("Missing required parameter 'id'");
+        return this.marketsService.getIngredientMarketPrices(args.id, {
+          tradeType: args.tradeType || undefined,
+          marketSlug: args.marketSlug || undefined,
+          days: Number(args.days) || 90,
+          includeHistory: args.includeHistory ?? true,
+        });
+      }
+
+      case "submit_pola_price": {
+        assertScope(auth, "read:products");
+        const parsed = createPolaSubmissionSchema.parse(args);
+        return this.marketsService.createPolaSubmission(parsed);
       }
 
       default:

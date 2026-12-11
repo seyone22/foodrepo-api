@@ -1,0 +1,590 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
+import { and, desc, eq, gte, ilike, or, SQL, sql } from "drizzle-orm";
+import { db } from "../../database/database.module";
+import {
+  ingredients,
+  marketPrices,
+  markets,
+  polaPriceSubmissions,
+  priceSources,
+} from "../../database/schema";
+import {
+  CreatePolaSubmissionDto,
+  IngredientMarketPricesQueryDto,
+  ListMarketsQueryDto,
+  ListPolaSubmissionsQueryDto,
+  MarketPricesQueryDto,
+} from "./dto/markets.dto";
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeSubmissionPrice(
+  price: number,
+  quantity: number,
+  unit: string,
+): { normalizedPrice: number; canonicalUnit: string } {
+  const safeQty = quantity > 0 ? quantity : 1;
+  switch (unit) {
+    case "g":
+      return {
+        normalizedPrice: +((price / safeQty) * 1000).toFixed(2),
+        canonicalUnit: "kg",
+      };
+    case "ml":
+      return {
+        normalizedPrice: +((price / safeQty) * 1000).toFixed(2),
+        canonicalUnit: "L",
+      };
+    default:
+      return {
+        normalizedPrice: +(price / safeQty).toFixed(2),
+        canonicalUnit: unit,
+      };
+  }
+}
+
+@Injectable()
+export class MarketsService {
+  async listMarkets(query: Partial<ListMarketsQueryDto> = {}) {
+    const page = Math.max(1, query.page || 1);
+    const limit = Math.min(200, Math.max(1, query.limit || 50));
+    const offset = (page - 1) * limit;
+
+    const conditions: (SQL | undefined)[] = [];
+    if (query.activeOnly !== false) {
+      conditions.push(eq(markets.isActive, true));
+    }
+    if (query.type) {
+      conditions.push(eq(markets.marketType, query.type));
+    }
+    if (query.district) {
+      conditions.push(ilike(markets.district, `%${query.district}%`));
+    }
+    if (query.province) {
+      conditions.push(ilike(markets.province, `%${query.province}%`));
+    }
+    if (query.search) {
+      const pattern = `%${query.search}%`;
+      conditions.push(
+        or(
+          ilike(markets.name, pattern),
+          ilike(markets.slug, pattern),
+          ilike(markets.city, pattern),
+          ilike(markets.district, pattern),
+        ),
+      );
+    }
+
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const [{ total }] = await db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(markets)
+      .where(whereClause);
+
+    const rows = await db
+      .select({
+        id: markets.id,
+        slug: markets.slug,
+        name: markets.name,
+        localNames: markets.localNames,
+        marketType: markets.marketType,
+        district: markets.district,
+        province: markets.province,
+        city: markets.city,
+        latitude: markets.latitude,
+        longitude: markets.longitude,
+        operatingDays: markets.operatingDays,
+        operatingHours: markets.operatingHours,
+        isActive: markets.isActive,
+        latestPriceDate: sql<string | null>`(
+          SELECT max(mp.price_date)::text
+          FROM foodrepo.market_prices mp
+          WHERE mp.market_id = ${markets.id}
+        )`,
+        observationCount: sql<number>`(
+          SELECT count(*)::int
+          FROM foodrepo.market_prices mp
+          WHERE mp.market_id = ${markets.id}
+        )`,
+      })
+      .from(markets)
+      .where(whereClause)
+      .orderBy(
+        sql`CASE ${markets.marketType}
+          WHEN 'sunday_pola' THEN 1
+          WHEN 'economic_centre' THEN 2
+          WHEN 'wholesale_hub' THEN 3
+          WHEN 'regional_aggregate' THEN 4
+          WHEN 'farm_gate' THEN 5
+          ELSE 6 END`,
+        markets.name,
+      )
+      .limit(limit)
+      .offset(offset);
+
+    return {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+      results: rows,
+    };
+  }
+
+  async getMarketPrices(
+    slugOrId: string,
+    query: Partial<MarketPricesQueryDto> = {},
+  ) {
+    const market = await this.findMarketBySlugOrId(slugOrId);
+    if (!market) {
+      throw new NotFoundException(`Market '${slugOrId}' not found`);
+    }
+
+    const limit = Math.min(200, Math.max(1, query.limit || 100));
+
+    // Determine target date (requested date or latest available date for this market)
+    let targetDate = query.date;
+    if (!targetDate) {
+      const latestConditions = [eq(marketPrices.marketId, market.id)];
+      if (query.tradeType) {
+        latestConditions.push(eq(marketPrices.tradeType, query.tradeType));
+      }
+      const [latest] = await db
+        .select({ maxDate: sql<string | null>`max(${marketPrices.priceDate})::text` })
+        .from(marketPrices)
+        .where(and(...latestConditions));
+      targetDate = latest?.maxDate || undefined;
+    }
+
+    if (!targetDate) {
+      return {
+        market,
+        priceDate: null,
+        count: 0,
+        items: [],
+      };
+    }
+
+    const conditions: (SQL | undefined)[] = [
+      eq(marketPrices.marketId, market.id),
+      eq(marketPrices.priceDate, targetDate),
+    ];
+    if (query.tradeType) {
+      conditions.push(eq(marketPrices.tradeType, query.tradeType));
+    }
+    if (query.search) {
+      const pattern = `%${query.search}%`;
+      conditions.push(
+        or(
+          ilike(marketPrices.rawItemName, pattern),
+          ilike(ingredients.name, pattern),
+        ),
+      );
+    }
+
+    const items = await db
+      .select({
+        id: marketPrices.id,
+        ingredientId: marketPrices.ingredientId,
+        ingredientName: ingredients.name,
+        rawItemName: marketPrices.rawItemName,
+        tradeType: marketPrices.tradeType,
+        periodType: marketPrices.periodType,
+        priceDate: marketPrices.priceDate,
+        periodLabel: marketPrices.periodLabel,
+        unit: marketPrices.unit,
+        priceMin: marketPrices.priceMin,
+        priceMax: marketPrices.priceMax,
+        priceAvg: marketPrices.priceAvg,
+        normalizedPrice: marketPrices.normalizedPrice,
+        currency: marketPrices.currency,
+        originType: marketPrices.originType,
+        changeWowPct: marketPrices.changeWowPct,
+        changeYoyPct: marketPrices.changeYoyPct,
+        sampleCount: marketPrices.sampleCount,
+        confidenceScore: marketPrices.confidenceScore,
+        sourceName: priceSources.name,
+      })
+      .from(marketPrices)
+      .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
+      .leftJoin(ingredients, eq(ingredients.id, marketPrices.ingredientId))
+      .where(and(...conditions))
+      .orderBy(marketPrices.tradeType, marketPrices.rawItemName)
+      .limit(limit);
+
+    return {
+      market,
+      priceDate: targetDate,
+      count: items.length,
+      items,
+    };
+  }
+
+  async getIngredientMarketPrices(
+    ingredientIdOrName: string,
+    query: Partial<IngredientMarketPricesQueryDto> = {},
+  ) {
+    // Resolve canonical ingredient by UUID or exact case-insensitive name
+    const [ingredient] = UUID_REGEX.test(ingredientIdOrName)
+      ? await db
+          .select({ id: ingredients.id, name: ingredients.name })
+          .from(ingredients)
+          .where(eq(ingredients.id, ingredientIdOrName))
+          .limit(1)
+      : await db
+          .select({ id: ingredients.id, name: ingredients.name })
+          .from(ingredients)
+          .where(sql`lower(${ingredients.name}) = lower(${ingredientIdOrName})`)
+          .limit(1);
+
+    if (!ingredient) {
+      throw new NotFoundException(
+        `Ingredient '${ingredientIdOrName}' not found`,
+      );
+    }
+
+    const days = Math.min(10000, Math.max(1, query.days || 90));
+    const historyLimit = Math.min(1000, Math.max(1, query.historyLimit || 200));
+    const sinceDate = new Date(Date.now() - days * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+
+    const baseConditions = [eq(marketPrices.ingredientId, ingredient.id)];
+    if (query.tradeType) {
+      baseConditions.push(eq(marketPrices.tradeType, query.tradeType));
+    }
+    if (query.marketType) {
+      baseConditions.push(eq(markets.marketType, query.marketType));
+    }
+    if (query.marketSlug) {
+      baseConditions.push(eq(markets.slug, query.marketSlug));
+    }
+
+    // 1. Latest observation per (market, tradeType, source)
+    const latestRows = await db
+      .selectDistinctOn(
+        [marketPrices.marketId, marketPrices.tradeType, marketPrices.sourceId],
+        {
+          id: marketPrices.id,
+          marketId: markets.id,
+          marketSlug: markets.slug,
+          marketName: markets.name,
+          marketType: markets.marketType,
+          district: markets.district,
+          sourceName: priceSources.name,
+          channel: priceSources.channel,
+          tradeType: marketPrices.tradeType,
+          periodType: marketPrices.periodType,
+          priceDate: marketPrices.priceDate,
+          periodLabel: marketPrices.periodLabel,
+          rawItemName: marketPrices.rawItemName,
+          originType: marketPrices.originType,
+          unit: marketPrices.unit,
+          priceMin: marketPrices.priceMin,
+          priceMax: marketPrices.priceMax,
+          priceAvg: marketPrices.priceAvg,
+          normalizedPrice: marketPrices.normalizedPrice,
+          currency: marketPrices.currency,
+          changeWowPct: marketPrices.changeWowPct,
+          changeYoyPct: marketPrices.changeYoyPct,
+          sampleCount: marketPrices.sampleCount,
+          confidenceScore: marketPrices.confidenceScore,
+        },
+      )
+      .from(marketPrices)
+      .innerJoin(markets, eq(markets.id, marketPrices.marketId))
+      .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
+      .where(and(...baseConditions))
+      .orderBy(
+        marketPrices.marketId,
+        marketPrices.tradeType,
+        marketPrices.sourceId,
+        desc(marketPrices.priceDate),
+      );
+
+    // Sort latest by recency descending
+    latestRows.sort((a, b) => (b.priceDate > a.priceDate ? 1 : -1));
+
+    // Compute clean channel summary over recent observations (last 30d from newest date)
+    const newestDate = latestRows[0]?.priceDate || null;
+    const recentCutoff = newestDate
+      ? new Date(new Date(newestDate).getTime() - 35 * 86_400_000)
+          .toISOString()
+          .slice(0, 10)
+      : sinceDate;
+
+    const recentLatest = latestRows.filter(
+      (r) => r.priceDate >= recentCutoff && r.normalizedPrice != null,
+    );
+    const wholesalePrices = recentLatest
+      .filter((r) => r.tradeType === "wholesale")
+      .map((r) => r.normalizedPrice!);
+    const retailPrices = recentLatest
+      .filter((r) => r.tradeType === "retail" && r.marketType !== "sunday_pola")
+      .map((r) => r.normalizedPrice!);
+    const polaPrices = recentLatest
+      .filter((r) => r.marketType === "sunday_pola")
+      .map((r) => r.normalizedPrice!);
+
+    const avg = (arr: number[]) =>
+      arr.length
+        ? +(arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)
+        : null;
+
+    const wholesaleAvg = avg(wholesalePrices);
+    const retailAvg = avg(retailPrices);
+    const spreadWholesaleToRetailPct =
+      wholesaleAvg && retailAvg
+        ? +(((retailAvg - wholesaleAvg) / wholesaleAvg) * 100).toFixed(1)
+        : null;
+
+    // 2. Historical time series
+    let history: any[] = [];
+    if (query.includeHistory !== false) {
+      history = await db
+        .select({
+          priceDate: marketPrices.priceDate,
+          periodType: marketPrices.periodType,
+          tradeType: marketPrices.tradeType,
+          marketSlug: markets.slug,
+          marketName: markets.name,
+          marketType: markets.marketType,
+          sourceName: priceSources.name,
+          rawItemName: marketPrices.rawItemName,
+          unit: marketPrices.unit,
+          priceMin: marketPrices.priceMin,
+          priceMax: marketPrices.priceMax,
+          priceAvg: marketPrices.priceAvg,
+          normalizedPrice: marketPrices.normalizedPrice,
+          changeWowPct: marketPrices.changeWowPct,
+          changeYoyPct: marketPrices.changeYoyPct,
+        })
+        .from(marketPrices)
+        .innerJoin(markets, eq(markets.id, marketPrices.marketId))
+        .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
+        .where(and(...baseConditions, gte(marketPrices.priceDate, sinceDate)))
+        .orderBy(desc(marketPrices.priceDate))
+        .limit(historyLimit);
+    }
+
+    return {
+      ingredient,
+      asOf: newestDate,
+      summary: {
+        wholesaleMin: wholesalePrices.length
+          ? Math.min(...wholesalePrices)
+          : null,
+        wholesaleMax: wholesalePrices.length
+          ? Math.max(...wholesalePrices)
+          : null,
+        wholesaleAvg,
+        retailMin: retailPrices.length ? Math.min(...retailPrices) : null,
+        retailMax: retailPrices.length ? Math.max(...retailPrices) : null,
+        retailAvg,
+        polaMin: polaPrices.length ? Math.min(...polaPrices) : null,
+        polaMax: polaPrices.length ? Math.max(...polaPrices) : null,
+        polaAvg: avg(polaPrices),
+        spreadWholesaleToRetailPct,
+        marketCount: latestRows.length,
+      },
+      latestByMarket: latestRows,
+      history,
+    };
+  }
+
+  async createPolaSubmission(dto: CreatePolaSubmissionDto) {
+    // 1. Resolve market
+    const market = dto.marketId
+      ? await this.findMarketBySlugOrId(dto.marketId)
+      : dto.marketSlug
+        ? await this.findMarketBySlugOrId(dto.marketSlug)
+        : null;
+    if (!market) {
+      throw new BadRequestException(
+        `Market '${dto.marketSlug || dto.marketId}' not found`,
+      );
+    }
+
+    // 2. Resolve ingredient (explicit UUID or exact name/alias lookup)
+    let resolvedIngredientId: string | null = dto.ingredientId ?? null;
+    if (resolvedIngredientId) {
+      const [exists] = await db
+        .select({ id: ingredients.id })
+        .from(ingredients)
+        .where(eq(ingredients.id, resolvedIngredientId))
+        .limit(1);
+      if (!exists) {
+        throw new BadRequestException(
+          `Ingredient '${resolvedIngredientId}' not found`,
+        );
+      }
+    } else {
+      const [match] = await db
+        .select({ id: ingredients.id })
+        .from(ingredients)
+        .where(
+          or(
+            sql`lower(${ingredients.name}) = lower(${dto.rawItemName})`,
+            sql`lower(${dto.rawItemName}) = ANY(SELECT lower(a) FROM unnest(${ingredients.aliases}) a)`,
+          ),
+        )
+        .limit(1);
+      resolvedIngredientId = match?.id ?? null;
+    }
+
+    // 3. Normalize submitted price to canonical unit
+    const { normalizedPrice, canonicalUnit } = normalizeSubmissionPrice(
+      dto.price,
+      dto.quantity ?? 1,
+      dto.unit,
+    );
+
+    // 4. Auto benchmark lookup (latest official retail price for this ingredient & unit)
+    let benchmarkPrice: number | null = null;
+    let deviationPct: number | null = null;
+    if (resolvedIngredientId) {
+      const [bench] = await db
+        .select({
+          normalizedPrice: marketPrices.normalizedPrice,
+          priceDate: marketPrices.priceDate,
+        })
+        .from(marketPrices)
+        .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
+        .where(
+          and(
+            eq(marketPrices.ingredientId, resolvedIngredientId),
+            eq(marketPrices.tradeType, "retail"),
+            eq(marketPrices.unit, canonicalUnit),
+            eq(priceSources.channel, "official_market"),
+          ),
+        )
+        .orderBy(desc(marketPrices.priceDate))
+        .limit(1);
+
+      if (bench?.normalizedPrice && bench.normalizedPrice > 0) {
+        benchmarkPrice = bench.normalizedPrice;
+        deviationPct = +(
+          ((normalizedPrice - benchmarkPrice) / benchmarkPrice) *
+          100
+        ).toFixed(1);
+      }
+    }
+
+    // 5. Outlier guardrail: flag if >40% off official retail benchmark
+    const isOutlier = deviationPct !== null && Math.abs(deviationPct) > 40;
+    const status: "pending" | "approved" | "flagged_outlier" = isOutlier
+      ? "flagged_outlier"
+      : dto.inputChannel === "field_agent"
+        ? "approved"
+        : "pending";
+
+    const [created] = await db
+      .insert(polaPriceSubmissions)
+      .values({
+        marketId: market.id,
+        ingredientId: resolvedIngredientId,
+        rawItemName: dto.rawItemName,
+        variety: dto.variety ?? null,
+        price: dto.price,
+        quantity: dto.quantity ?? 1,
+        unit: canonicalUnit,
+        normalizedPrice,
+        inputChannel: dto.inputChannel ?? "web_form",
+        evidenceUrl: dto.evidenceUrl ?? null,
+        rawTranscript: dto.rawTranscript ?? null,
+        reporterId: dto.reporterId ?? null,
+        latitude: dto.latitude ?? null,
+        longitude: dto.longitude ?? null,
+        observedAt: dto.observedAt ? new Date(dto.observedAt) : new Date(),
+        benchmarkPrice,
+        deviationPct,
+        status,
+      })
+      .returning();
+
+    return {
+      submission: created,
+      market: { id: market.id, slug: market.slug, name: market.name },
+      guardrail: {
+        benchmarkPrice,
+        deviationPct,
+        isOutlier,
+        thresholdPct: 40,
+      },
+    };
+  }
+
+  async listPolaSubmissions(query: Partial<ListPolaSubmissionsQueryDto> = {}) {
+    const page = Math.max(1, query.page || 1);
+    const limit = Math.min(100, Math.max(1, query.limit || 50));
+    const offset = (page - 1) * limit;
+
+    const conditions: (SQL | undefined)[] = [];
+    if (query.status) {
+      conditions.push(eq(polaPriceSubmissions.status, query.status));
+    }
+    if (query.marketSlug) {
+      conditions.push(eq(markets.slug, query.marketSlug));
+    }
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const rows = await db
+      .select({
+        id: polaPriceSubmissions.id,
+        marketSlug: markets.slug,
+        marketName: markets.name,
+        ingredientId: polaPriceSubmissions.ingredientId,
+        ingredientName: ingredients.name,
+        rawItemName: polaPriceSubmissions.rawItemName,
+        variety: polaPriceSubmissions.variety,
+        price: polaPriceSubmissions.price,
+        quantity: polaPriceSubmissions.quantity,
+        unit: polaPriceSubmissions.unit,
+        normalizedPrice: polaPriceSubmissions.normalizedPrice,
+        inputChannel: polaPriceSubmissions.inputChannel,
+        benchmarkPrice: polaPriceSubmissions.benchmarkPrice,
+        deviationPct: polaPriceSubmissions.deviationPct,
+        status: polaPriceSubmissions.status,
+        observedAt: polaPriceSubmissions.observedAt,
+        createdAt: polaPriceSubmissions.createdAt,
+      })
+      .from(polaPriceSubmissions)
+      .innerJoin(markets, eq(markets.id, polaPriceSubmissions.marketId))
+      .leftJoin(
+        ingredients,
+        eq(ingredients.id, polaPriceSubmissions.ingredientId),
+      )
+      .where(whereClause)
+      .orderBy(desc(polaPriceSubmissions.observedAt))
+      .limit(limit)
+      .offset(offset);
+
+    return {
+      page,
+      limit,
+      count: rows.length,
+      results: rows,
+    };
+  }
+
+  private async findMarketBySlugOrId(slugOrId: string) {
+    const [row] = UUID_REGEX.test(slugOrId)
+      ? await db
+          .select()
+          .from(markets)
+          .where(eq(markets.id, slugOrId))
+          .limit(1)
+      : await db
+          .select()
+          .from(markets)
+          .where(eq(markets.slug, slugOrId.toLowerCase()))
+          .limit(1);
+    return row ?? null;
+  }
+}

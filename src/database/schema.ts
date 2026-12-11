@@ -3,6 +3,7 @@ import {
   text,
   varchar,
   timestamp,
+  date,
   jsonb,
   uuid,
   real,
@@ -29,7 +30,58 @@ export const auditStatusEnum = foodrepo.enum("audit_status", [
   "failed",
   "partial_success",
 ]);
-export const sourceTypeEnum = foodrepo.enum("source_type", ["api", "scraper"]);
+export const sourceTypeEnum = foodrepo.enum("source_type", [
+  "api",
+  "scraper",
+  "pdf_report",
+  "json_feed",
+  "csv_feed",
+  "crowd",
+]);
+export const priceChannelEnum = foodrepo.enum("price_channel", [
+  "supermarket",
+  "official_market",
+  "economic_centre",
+  "sunday_pola",
+  "farm_gate",
+]);
+export const marketTypeEnum = foodrepo.enum("market_type", [
+  "economic_centre",
+  "wholesale_hub",
+  "municipal_market",
+  "sunday_pola",
+  "regional_aggregate",
+  "farm_gate",
+]);
+export const tradeTypeEnum = foodrepo.enum("trade_type", [
+  "wholesale",
+  "retail",
+  "farm_gate",
+]);
+export const periodTypeEnum = foodrepo.enum("period_type", [
+  "daily",
+  "weekly",
+  "monthly",
+  "spot",
+]);
+export const originTypeEnum = foodrepo.enum("origin_type", [
+  "local",
+  "imported",
+  "unknown",
+]);
+export const submissionChannelEnum = foodrepo.enum("submission_channel", [
+  "web_form",
+  "whatsapp",
+  "voice_note",
+  "photo_ocr",
+  "field_agent",
+]);
+export const submissionStatusEnum = foodrepo.enum("submission_status", [
+  "pending",
+  "approved",
+  "rejected",
+  "flagged_outlier",
+]);
 
 // ----------------------------------------------------------------------
 // TABLES (Scoped to the custom schema)
@@ -172,6 +224,7 @@ export const priceSources = foodrepo.table("price_sources", {
   logo: text("logo"),
   baseUrl: text("base_url"),
   type: sourceTypeEnum("type").default("api"),
+  channel: priceChannelEnum("channel").default("supermarket").notNull(),
   lastFetch: timestamp("last_fetch"),
   notes: text("notes"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -302,6 +355,171 @@ export const queryEmbeddings = foodrepo.table("query_embeddings", {
 });
 
 // ----------------------------------------------------------------------
+// MARKET & SUNDAY POLA PRICING TABLES
+// ----------------------------------------------------------------------
+
+export const markets = foodrepo.table(
+  "markets",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    localNames: jsonb("local_names")
+      .$type<{ si?: string; ta?: string }>()
+      .default({}),
+    marketType: marketTypeEnum("market_type").notNull(),
+    district: text("district"),
+    province: text("province"),
+    city: text("city"),
+    latitude: doublePrecision("latitude"),
+    longitude: doublePrecision("longitude"),
+    operatingDays: text("operating_days").array(),
+    operatingHours: text("operating_hours"),
+    isActive: boolean("is_active").default(true).notNull(),
+    metadata: jsonb("metadata").default({}),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("idx_markets_type").on(table.marketType),
+    index("idx_markets_district").on(table.district),
+  ],
+);
+
+export const marketCommodityMappings = foodrepo.table(
+  "market_commodity_mappings",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    sourceId: uuid("source_id")
+      .references(() => priceSources.id)
+      .notNull(),
+    rawName: text("raw_name").notNull(),
+    rawCategory: text("raw_category"),
+    ingredientId: uuid("ingredient_id").references(() => ingredients.id, {
+      onDelete: "set null",
+    }),
+    variety: text("variety"),
+    grade: text("grade"),
+    originType: originTypeEnum("origin_type").default("unknown").notNull(),
+    rawUnit: text("raw_unit").notNull(),
+    canonicalUnit: text("canonical_unit").notNull(),
+    unitMultiplier: doublePrecision("unit_multiplier").default(1).notNull(),
+    confidence: real("confidence"),
+    method: text("method").default("manual").notNull(),
+    notes: text("notes"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("uq_market_commodity_source_raw").on(
+      table.sourceId,
+      table.rawName,
+    ),
+    index("idx_market_commodity_ingredient").on(table.ingredientId),
+  ],
+);
+
+export const marketPrices = foodrepo.table(
+  "market_prices",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ingredientId: uuid("ingredient_id").references(() => ingredients.id, {
+      onDelete: "set null",
+    }),
+    mappingId: uuid("mapping_id").references(() => marketCommodityMappings.id, {
+      onDelete: "set null",
+    }),
+    marketId: uuid("market_id")
+      .references(() => markets.id)
+      .notNull(),
+    sourceId: uuid("source_id")
+      .references(() => priceSources.id)
+      .notNull(),
+    tradeType: tradeTypeEnum("trade_type").notNull(),
+    periodType: periodTypeEnum("period_type").notNull(),
+    priceDate: date("price_date", { mode: "string" }).notNull(),
+    periodLabel: text("period_label"),
+    rawItemName: text("raw_item_name").notNull(),
+    variety: text("variety"),
+    grade: text("grade"),
+    originType: originTypeEnum("origin_type").default("unknown").notNull(),
+    unit: text("unit").notNull(),
+    priceMin: doublePrecision("price_min"),
+    priceMax: doublePrecision("price_max"),
+    priceAvg: doublePrecision("price_avg"),
+    priceMedian: doublePrecision("price_median"),
+    normalizedPrice: doublePrecision("normalized_price"),
+    currency: varchar("currency", { length: 3 }).default("LKR").notNull(),
+    change1dPct: real("change_1d_pct"),
+    changeWowPct: real("change_wow_pct"),
+    changeYoyPct: real("change_yoy_pct"),
+    sampleCount: integer("sample_count").default(1).notNull(),
+    confidenceScore: real("confidence_score").default(1.0).notNull(),
+    rawPayload: jsonb("raw_payload"),
+    observedAt: timestamp("observed_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("uq_market_prices_obs").on(
+      table.sourceId,
+      table.marketId,
+      table.rawItemName,
+      table.tradeType,
+      table.periodType,
+      table.priceDate,
+    ),
+    index("idx_market_prices_ingredient_date").on(
+      table.ingredientId,
+      table.tradeType,
+      table.priceDate,
+    ),
+    index("idx_market_prices_market_date").on(table.marketId, table.priceDate),
+    index("idx_market_prices_date_trade").on(table.priceDate, table.tradeType),
+  ],
+);
+
+export const polaPriceSubmissions = foodrepo.table(
+  "pola_price_submissions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    marketId: uuid("market_id")
+      .references(() => markets.id)
+      .notNull(),
+    ingredientId: uuid("ingredient_id").references(() => ingredients.id, {
+      onDelete: "set null",
+    }),
+    rawItemName: text("raw_item_name").notNull(),
+    variety: text("variety"),
+    price: doublePrecision("price").notNull(),
+    quantity: real("quantity").default(1).notNull(),
+    unit: text("unit").notNull(),
+    normalizedPrice: doublePrecision("normalized_price"),
+    inputChannel: submissionChannelEnum("input_channel").notNull(),
+    evidenceUrl: text("evidence_url"),
+    rawTranscript: text("raw_transcript"),
+    reporterId: text("reporter_id"),
+    reporterTrustScore: real("reporter_trust_score").default(0.5).notNull(),
+    latitude: doublePrecision("latitude"),
+    longitude: doublePrecision("longitude"),
+    observedAt: timestamp("observed_at").defaultNow().notNull(),
+    benchmarkPrice: doublePrecision("benchmark_price"),
+    deviationPct: real("deviation_pct"),
+    status: submissionStatusEnum("status").default("pending").notNull(),
+    reviewedBy: text("reviewed_by"),
+    reviewedAt: timestamp("reviewed_at"),
+    rejectionReason: text("rejection_reason"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("idx_pola_sub_status_obs").on(table.status, table.observedAt),
+    index("idx_pola_sub_market_obs").on(table.marketId, table.observedAt),
+    index("idx_pola_sub_ingredient").on(table.ingredientId),
+  ],
+);
+
+// ----------------------------------------------------------------------
 // RELATIONS
 // ----------------------------------------------------------------------
 
@@ -350,3 +568,56 @@ export const stockHistoryRelations = relations(stockHistories, ({ one }) => ({
     references: [products.id],
   }),
 }));
+
+export const marketRelations = relations(markets, ({ many }) => ({
+  marketPrices: many(marketPrices),
+  polaSubmissions: many(polaPriceSubmissions),
+}));
+
+export const marketCommodityMappingRelations = relations(
+  marketCommodityMappings,
+  ({ one, many }) => ({
+    source: one(priceSources, {
+      fields: [marketCommodityMappings.sourceId],
+      references: [priceSources.id],
+    }),
+    ingredient: one(ingredients, {
+      fields: [marketCommodityMappings.ingredientId],
+      references: [ingredients.id],
+    }),
+    marketPrices: many(marketPrices),
+  }),
+);
+
+export const marketPriceRelations = relations(marketPrices, ({ one }) => ({
+  ingredient: one(ingredients, {
+    fields: [marketPrices.ingredientId],
+    references: [ingredients.id],
+  }),
+  mapping: one(marketCommodityMappings, {
+    fields: [marketPrices.mappingId],
+    references: [marketCommodityMappings.id],
+  }),
+  market: one(markets, {
+    fields: [marketPrices.marketId],
+    references: [markets.id],
+  }),
+  source: one(priceSources, {
+    fields: [marketPrices.sourceId],
+    references: [priceSources.id],
+  }),
+}));
+
+export const polaPriceSubmissionRelations = relations(
+  polaPriceSubmissions,
+  ({ one }) => ({
+    market: one(markets, {
+      fields: [polaPriceSubmissions.marketId],
+      references: [markets.id],
+    }),
+    ingredient: one(ingredients, {
+      fields: [polaPriceSubmissions.ingredientId],
+      references: [ingredients.id],
+    }),
+  }),
+);

@@ -9,6 +9,7 @@ import { MappingsModule } from "./modules/mappings/mappings.module";
 import { UsdaModule } from "./modules/usda/usda.module";
 import { AdminModule } from "./modules/admin/admin.module";
 import { RecipesModule } from "./modules/recipes/recipes.module";
+import { MarketsModule } from "./modules/markets/markets.module";
 import { McpModule } from "./modules/mcp/mcp.module";
 
 @Module({
@@ -28,6 +29,7 @@ import { McpModule } from "./modules/mcp/mcp.module";
     UsdaModule,
     AdminModule,
     RecipesModule,
+    MarketsModule,
     McpModule,
   ],
   providers: [
