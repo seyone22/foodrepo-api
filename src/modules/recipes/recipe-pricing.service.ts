@@ -2152,6 +2152,7 @@ export async function evaluateRecipePricing(
         apple: ["apple", "fresh apple", "apples"],
         "apple juice": ["apple juice", "apple nectar"],
         "lemon juice": ["lemon juice", "lemon", "fresh lemon"],
+        "fresh lemon juice": ["lemon juice", "lemon", "fresh lemon"],
         "black pepper": ["black pepper", "pepper powder", "peppercorns"],
         milk: ["fresh milk", "uht milk", "full cream milk", "milk"],
         garlic: ["garlic 1kg", "garlic", "fresh garlic"],
