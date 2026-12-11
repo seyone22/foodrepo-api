@@ -193,7 +193,7 @@ const SL_RULES: Array<[RegExp, string[]]> = [
   [/mora|shark/i, ["shark"]],
   [/prawn|shrimp/i, ["prawn", "shrimp"]],
   [/sprat/i, ["sprat", "anchovy"]],
-  [/lakspray|anchor|maliban|pelwatta|highland|milk\s*powder|lactogen/i, ["milk powder", "powdered milk"]],
+  [/lakspray|anchor|maliban|pelwatta|highland|milk\s*powder/i, ["milk powder", "powdered milk"]],
   [/betel/i, ["betel leaf"]],
 ];
 
