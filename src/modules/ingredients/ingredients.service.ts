@@ -2429,7 +2429,7 @@ Use valid JSON only.`;
         AND (
           d.dcs_price_kg IS NOT NULL
           OR (s.sm_median_kg IS NOT NULL AND s.sm_count >= 5 AND lower(trim(i.name)) IN (
-            'soy chunk', 'peanut', 'egg', 'tuna', 'chicken', 'red lentil', 'lentil',
+            'soy chunk', 'peanut', 'egg', 'chicken', 'red lentil', 'lentil',
             'chickpea', 'mung bean', 'milk powder', 'milk', 'curd', 'tofu', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'paneer', 'mozzarella cheese', 'cheddar', 'parmesan', 'yogurt'
           ))
         )
