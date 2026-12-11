@@ -10,6 +10,10 @@ import {
   getRecentCbslReportCandidates,
   parseCbslDailyPdf,
 } from "../src/common/utils/cbsl-pdf-parser";
+import {
+  fetchLatestHartiWeeklyBulletins,
+  parseHartiWeeklyPdf,
+} from "../src/common/utils/harti-weekly-pdf-parser";
 
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
@@ -698,6 +702,141 @@ async function run() {
   } catch (err: any) {
     sourceStats.cbsl_daily = { rows: 0, error: err.message };
     console.error("[CBSL Daily] Failed:", err.message);
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. HARTI Weekly Food Commodities Bulletin (25-District Regional Retail)
+  // -------------------------------------------------------------------------
+  sourceStats["HARTI Weekly Bulletin"] = { rows: 0 };
+  try {
+    let hartiWeeklySourceId = sourceByName.get("HARTI Weekly Bulletin");
+    if (!hartiWeeklySourceId && !IS_DRY_RUN) {
+      const [created] = await sql`
+        INSERT INTO foodrepo.price_sources (name, country, base_url, type, channel, notes)
+        VALUES (
+          'HARTI Weekly Bulletin',
+          'LK',
+          'https://www.harti.gov.lk/weekly-price.php',
+          'pdf_report'::foodrepo.source_type,
+          'official_market'::foodrepo.price_channel,
+          'HARTI Weekly Food Commodities Bulletin covering regional retail prices across Sri Lanka districts.'
+        )
+        ON CONFLICT (name) DO UPDATE SET updated_at = NOW()
+        RETURNING id
+      `;
+      hartiWeeklySourceId = created.id;
+      if (hartiWeeklySourceId) {
+        sourceByName.set("HARTI Weekly Bulletin", hartiWeeklySourceId);
+      }
+    }
+
+    if (hartiWeeklySourceId) {
+      const bulletins = await fetchLatestHartiWeeklyBulletins(1);
+      if (bulletins.length > 0) {
+        const latest = bulletins[0];
+        const pdfRes = await fetch(latest.pdfUrl, {
+          headers: { "User-Agent": BROWSER_UA },
+        });
+        if (!pdfRes.ok) {
+          throw new Error(`HTTP ${pdfRes.status} fetching ${latest.pdfUrl}`);
+        }
+        const buf = Buffer.from(await pdfRes.arrayBuffer());
+        const parsed = await parseHartiWeeklyPdf(buf, latest.endDate);
+        const priceDate = parsed.priceDate || latest.endDate;
+
+        // Ensure all regional markets exist in foodrepo.markets
+        const uniqueMarkets = new Map<
+          string,
+          { slug: string; name: string; district: string; province: string }
+        >();
+        for (const r of parsed.rows) {
+          if (!uniqueMarkets.has(r.marketSlug)) {
+            uniqueMarkets.set(r.marketSlug, {
+              slug: r.marketSlug,
+              name: r.marketName,
+              district: r.district,
+              province: r.province,
+            });
+          }
+        }
+
+        for (const m of uniqueMarkets.values()) {
+          if (!marketBySlug.has(m.slug) && !IS_DRY_RUN) {
+            const [inserted] = await sql`
+              INSERT INTO foodrepo.markets (slug, name, market_type, district, province, is_active)
+              VALUES (${m.slug}, ${m.name}, 'municipal_market'::foodrepo.market_type, ${m.district}, ${m.province}, true)
+              ON CONFLICT (slug) DO UPDATE SET
+                district = COALESCE(foodrepo.markets.district, EXCLUDED.district),
+                province = COALESCE(foodrepo.markets.province, EXCLUDED.province),
+                updated_at = NOW()
+              RETURNING id
+            `;
+            marketBySlug.set(m.slug, inserted.id);
+          }
+        }
+
+        let count = 0;
+        for (const r of parsed.rows) {
+          const marketId = marketBySlug.get(r.marketSlug);
+          if (!marketId) continue;
+
+          const ingHit =
+            ingIndex.get(r.canonicalIngredient.toLowerCase()) ||
+            resolveIngredient(r.canonicalIngredient) ||
+            resolveIngredient(r.commodityRaw);
+          const mRec = registerMapping(
+            hartiWeeklySourceId,
+            r.commodityRaw,
+            r.tableCode,
+            r.unit,
+          );
+          if (!mRec.ingredientId && ingHit?.id) {
+            mRec.ingredientId = ingHit.id;
+            mRec.method = "harti_weekly_exact";
+          }
+
+          pushObs({
+            ingredient_id: mRec.ingredientId,
+            mapping_id: null,
+            market_id: marketId,
+            source_id: hartiWeeklySourceId,
+            trade_type: "retail",
+            period_type: "weekly",
+            price_date: priceDate,
+            period_label: latest.weekLabel,
+            raw_item_name: r.commodityRaw,
+            variety: r.variety,
+            grade: null,
+            origin_type: detectOrigin(r.commodityRaw),
+            unit: r.unit,
+            price_min: r.priceMin,
+            price_max: r.priceMax,
+            price_avg: r.priceAvg,
+            price_median: r.priceAvg,
+            normalized_price: r.priceAvg,
+            currency: "LKR",
+            change_1d_pct: null,
+            change_wow_pct: null,
+            change_yoy_pct: null,
+            sample_count: 1,
+            confidence_score: 1.0,
+          });
+          count++;
+        }
+
+        sourceStats["HARTI Weekly Bulletin"] = {
+          rows: count,
+          latestDate: priceDate,
+        };
+        touchedSources.push(hartiWeeklySourceId);
+        console.log(
+          `[HARTI Weekly] Parsed ${count} retail observations for ${latest.weekLabel} (${priceDate}).`,
+        );
+      }
+    }
+  } catch (err: any) {
+    sourceStats["HARTI Weekly Bulletin"].error = err.message;
+    console.error("[HARTI Weekly] Failed:", err.message);
   }
 
   const failedCount = Object.values(sourceStats).filter((s) => s.error).length;

@@ -599,20 +599,30 @@ export class MarketsService {
   }
 
   async getDistrictHeatmap() {
-    const HEATMAP_ITEMS: Array<{ key: string; label: string; unit: string }> = [
-      { key: "basket", label: "25-District Basket Index", unit: "Index (100 = avg)" },
-      { key: "carrot", label: "Carrot", unit: "LKR/kg" },
-      { key: "bean", label: "Beans", unit: "LKR/kg" },
-      { key: "tomato", label: "Tomato", unit: "LKR/kg" },
-      { key: "cabbage", label: "Cabbage", unit: "LKR/kg" },
-      { key: "coconut", label: "Coconut", unit: "LKR/nut" },
-      { key: "rice", label: "Rice", unit: "LKR/kg" },
-      { key: "onion", label: "Red Onion", unit: "LKR/kg" },
-      { key: "potato", label: "Potato", unit: "LKR/kg" },
-      { key: "fish", label: "Fish", unit: "LKR/kg" },
-      { key: "meat", label: "Chicken / Meat", unit: "LKR/kg" },
-      { key: "egg", label: "Egg", unit: "LKR/each" },
-      { key: "banana", label: "Banana", unit: "LKR/kg" },
+    const HEATMAP_ITEMS: Array<{
+      key: string;
+      label: string;
+      unit: string;
+      ingredients: string[];
+    }> = [
+      { key: "basket", label: "25-District Basket Index", unit: "Index (100 = avg)", ingredients: [] },
+      { key: "carrot", label: "Carrot", unit: "LKR/kg", ingredients: ["carrot"] },
+      { key: "bean", label: "Beans", unit: "LKR/kg", ingredients: ["green bean", "bean"] },
+      { key: "tomato", label: "Tomato", unit: "LKR/kg", ingredients: ["tomato"] },
+      { key: "cabbage", label: "Cabbage", unit: "LKR/kg", ingredients: ["cabbage"] },
+      { key: "coconut", label: "Coconut", unit: "LKR/nut", ingredients: ["coconut"] },
+      { key: "rice", label: "Rice", unit: "LKR/kg", ingredients: ["rice"] },
+      { key: "onion", label: "Red Onion", unit: "LKR/kg", ingredients: ["red onion", "onion"] },
+      { key: "potato", label: "Potato", unit: "LKR/kg", ingredients: ["potato"] },
+      {
+        key: "fish",
+        label: "Fish",
+        unit: "LKR/kg",
+        ingredients: ["yellowfin tuna", "bonito tuna", "sardine", "herring", "mackerel", "fish"],
+      },
+      { key: "meat", label: "Chicken / Meat", unit: "LKR/kg", ingredients: ["chicken", "meat"] },
+      { key: "egg", label: "Egg", unit: "LKR/each", ingredients: ["egg"] },
+      { key: "banana", label: "Banana", unit: "LKR/kg", ingredients: ["banana"] },
     ];
 
     const DISTRICT_OVERRIDES: Record<string, string> = {
@@ -631,17 +641,32 @@ export class MarketsService {
       return `${cleaned} District`;
     };
 
-    // 1. Fetch latest nationwide (>=20 districts) retail snapshot per staple
-    const stapleKeys = HEATMAP_ITEMS.filter((i) => i.key !== "basket").map(
-      (i) => i.key,
+    // Map canonical ingredient names -> heatmap staple key
+    const ingToKey = new Map<string, string>();
+    const allIngredientNames: string[] = [];
+    for (const item of HEATMAP_ITEMS) {
+      for (const ing of item.ingredients) {
+        ingToKey.set(ing, item.key);
+        allIngredientNames.push(ing);
+      }
+    }
+
+    const caseBranches = HEATMAP_ITEMS.filter((i) => i.ingredients.length > 0).map(
+      (i) =>
+        sql`WHEN LOWER(i.name) IN (${sql.join(
+          i.ingredients.map((n) => sql`${n}`),
+          sql`, `,
+        )}) THEN ${i.key}`,
     );
 
+    // 1. Fetch latest nationwide (>=18 districts) retail snapshot per staple
     const districtRowsResult = await db.execute(sql`
-      WITH date_coverage AS (
+      WITH mapped_prices AS (
         SELECT
-          LOWER(i.name) AS ing_key,
+          CASE ${sql.join(caseBranches, sql` `)} END AS staple_key,
+          m.district,
           mp.price_date,
-          COUNT(DISTINCT m.district) AS dist_cnt
+          mp.price_avg
         FROM foodrepo.market_prices mp
         JOIN foodrepo.markets m ON m.id = mp.market_id
         JOIN foodrepo.ingredients i ON i.id = mp.ingredient_id
@@ -650,35 +675,36 @@ export class MarketsService {
           AND mp.price_avg IS NOT NULL
           AND mp.price_avg > 0
           AND LOWER(i.name) IN (${sql.join(
-            stapleKeys.map((k) => sql`${k}`),
+            allIngredientNames.map((n) => sql`${n}`),
             sql`, `,
           )})
-        GROUP BY LOWER(i.name), mp.price_date
-        HAVING COUNT(DISTINCT m.district) >= 20
+      ),
+      date_coverage AS (
+        SELECT
+          staple_key,
+          price_date,
+          COUNT(DISTINCT district) AS dist_cnt
+        FROM mapped_prices
+        WHERE staple_key IS NOT NULL
+        GROUP BY staple_key, price_date
+        HAVING COUNT(DISTINCT district) >= 18
       ),
       latest_full_date AS (
-        SELECT ing_key, MAX(price_date) AS target_date
+        SELECT staple_key, MAX(price_date) AS target_date
         FROM date_coverage
-        GROUP BY ing_key
+        GROUP BY staple_key
       )
       SELECT
-        lfd.ing_key,
-        m.district,
+        lfd.staple_key AS ing_key,
+        mp.district,
         ROUND(AVG(mp.price_avg)::numeric, 1)::float8 AS avg_price,
         lfd.target_date::text AS as_of
       FROM latest_full_date lfd
-      JOIN foodrepo.ingredients i ON LOWER(i.name) = lfd.ing_key
-      JOIN foodrepo.market_prices mp
-        ON mp.ingredient_id = i.id
+      JOIN mapped_prices mp
+        ON mp.staple_key = lfd.staple_key
        AND mp.price_date = lfd.target_date
-       AND mp.trade_type = 'retail'
-       AND mp.price_avg IS NOT NULL
-       AND mp.price_avg > 0
-      JOIN foodrepo.markets m
-        ON m.id = mp.market_id
-       AND m.district IS NOT NULL
-      GROUP BY lfd.ing_key, m.district, lfd.target_date
-      ORDER BY lfd.ing_key, m.district
+      GROUP BY lfd.staple_key, mp.district, lfd.target_date
+      ORDER BY lfd.staple_key, mp.district
     `);
 
     const districtRows = (
@@ -816,7 +842,9 @@ export class MarketsService {
 
     return {
       asOf: latestSnapshotDate,
-      items: HEATMAP_ITEMS.filter((i) => (byKey[i.key]?.length ?? 0) > 0),
+      items: HEATMAP_ITEMS.filter((i) => (byKey[i.key]?.length ?? 0) > 0).map(
+        ({ key, label, unit }) => ({ key, label, unit }),
+      ),
       heatmap: byKey,
       decs,
     };
