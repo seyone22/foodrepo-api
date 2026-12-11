@@ -2587,6 +2587,355 @@ Use valid JSON only.`;
       items,
     };
   }
+
+  /**
+   * Live Sri Lanka ingredient prices grouped by culinary category hub
+   * (joins 5-chain supermarket medians/mins + 45-day DCS Colombo Open-Market Retail).
+   */
+  async getIngredientsByCategory(categorySlug: string) {
+    const slug = categorySlug.trim().toLowerCase();
+
+    const CATEGORY_CONFIG: Record<
+      string,
+      {
+        title: string;
+        partOfRegex: string;
+        includeNames: string[];
+      }
+    > = {
+      vegetables: {
+        title: "Vegetables",
+        partOfRegex: "vegetable|gourd|root|tuber|leafy|allium|brassica|nightshade",
+        includeNames: [
+          "tomato", "carrot", "cabbage", "eggplant", "green bean", "potato",
+          "onion", "shallot", "red onion", "green chili", "pumpkin", "beet",
+          "beetroot", "radish", "okra", "cucumber", "bitter gourd", "snake gourd",
+          "ridge gourd", "ash plantain", "leek", "capsicum", "bell pepper",
+          "sweet potato", "manioc", "cassava", "drumstick", "kohila", "spinach",
+          "gotu kola", "kankun", "garlic", "ginger", "lime", "cauliflower", "broccoli",
+        ],
+      },
+      fruits: {
+        title: "Fruits",
+        partOfRegex: "fruit|citrus|berry|melon|tropical",
+        includeNames: [
+          "banana", "plantain", "papaya", "pineapple", "mango", "avocado",
+          "watermelon", "orange", "apple", "grape", "lime", "lemon", "passion fruit",
+          "guava", "wood apple", "king coconut", "coconut", "pomegranate", "woodapple",
+          "soursop", "jackfruit", "rambutan", "mangosteen", "amberella",
+        ],
+      },
+      "fish-seafood": {
+        title: "Fish & Seafood",
+        partOfRegex: "fish|seafood|shellfish|crustacean|mollusk",
+        includeNames: [
+          "yellowfin tuna", "bonito tuna", "tuna", "mackerel", "canned fish",
+          "maldive fish", "sprat", "prawn", "shrimp", "shark", "swordfish",
+          "mullet", "giant trevally", "queenfish", "sardine", "salmon", "crab",
+          "squid", "cuttlefish", "anchovy", "herring", "kingfish",
+        ],
+      },
+      "meat-poultry": {
+        title: "Meat, Poultry & Eggs",
+        partOfRegex: "meat|poultry|egg|livestock|game",
+        includeNames: [
+          "chicken", "egg", "beef", "pork", "mutton", "lamb", "goat", "duck", "turkey",
+        ],
+      },
+      "rice-grains": {
+        title: "Rice, Flour & Grains",
+        partOfRegex: "rice|grain|cereal|flour|millet|oat|wheat",
+        includeNames: [
+          "rice", "samba rice", "red rice", "white rice", "basmati rice",
+          "wheat flour", "rice flour", "kurakkan", "finger millet", "oats",
+          "corn", "maize", "semolina", "barley", "quinoa", "bread", "pasta", "noodle",
+        ],
+      },
+      "pulses-lentils": {
+        title: "Dhal, Pulses & Legumes",
+        partOfRegex: "legume|pulse|lentil|bean|pea|soy",
+        includeNames: [
+          "masoor dal", "red lentil", "lentil", "chickpea", "mung bean",
+          "soy chunk", "tofu", "cowpea", "black gram", "urad dal", "toor dal",
+          "peanut", "kidney bean", "black bean", "soybean",
+        ],
+      },
+      spices: {
+        title: "Spices, Herbs & Condiments",
+        partOfRegex: "spice|herb|seasoning|condiment|pepper|chili|curry",
+        includeNames: [
+          "turmeric", "cinnamon", "black pepper", "pepper", "cardamom", "clove",
+          "nutmeg", "cumin", "cumin seed", "coriander", "coriander seed",
+          "fenugreek", "fennel", "fennel seed", "mustard", "mustard seed",
+          "goraka", "tamarind", "curry leaves", "pandan", "lemongrass",
+          "chili powder", "curry powder", "dried chili", "salt", "vinegar",
+        ],
+      },
+      dairy: {
+        title: "Dairy & Milk",
+        partOfRegex: "dairy|milk|cheese|yogurt|butter|cream",
+        includeNames: [
+          "milk", "milk powder", "curd", "yogurt", "paneer", "mozzarella cheese",
+          "cheddar", "parmesan", "cheese", "butter", "ghee", "condensed milk",
+          "heavy cream", "cream cheese", "cottage cheese",
+        ],
+      },
+    };
+
+    const cfg = CATEGORY_CONFIG[slug];
+    if (!cfg) {
+      throw new NotFoundException(`Unknown price category: ${categorySlug}`);
+    }
+
+    const result = await db.execute(sql`
+      WITH latest_dcs AS (
+        SELECT
+          mp.ingredient_id,
+          round(avg(mp.normalized_price)::numeric, 0) AS dcs_price,
+          max(mp.unit) AS dcs_unit
+        FROM foodrepo.market_prices mp
+        JOIN foodrepo.price_sources ps ON ps.id = mp.source_id
+        WHERE ps.name = 'DCS Colombo Weekly Retail'
+          AND mp.price_date >= NOW() - INTERVAL '45 days'
+          AND mp.normalized_price > 0
+        GROUP BY mp.ingredient_id
+      ),
+      sm_norm AS (
+        SELECT
+          m.matched_ingredients[1] AS ingredient_id,
+          ps.name AS store_name,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('kg', 'kgs', 'kilogram') AND p.quantity >= 0.1 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('g', 'gm', 'gms', 'gram', 'grams') AND p.quantity >= 25 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('l', 'lt', 'ltr', 'liter', 'litre', 'liters', 'litres') AND p.quantity >= 0.1 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('ml', 'mls') AND p.quantity >= 100 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc') AND lower(trim(i.name)) IN ('egg', 'coconut') AND p.quantity >= 1 THEN p.price / p.quantity
+            ELSE NULL
+          END AS norm_price,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('l', 'lt', 'ltr', 'liter', 'litre', 'liters', 'litres', 'ml', 'mls') THEN 'L'
+            WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc') AND lower(trim(i.name)) IN ('egg', 'coconut') THEN 'each'
+            ELSE 'kg'
+          END AS norm_unit
+        FROM foodrepo.products p
+        JOIN foodrepo.mappings m ON m.product_id = p.id
+        JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE ps.channel = 'supermarket'
+          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark')
+          AND array_length(m.matched_ingredients, 1) = 1
+          AND p.price > 0
+          AND p.unit IS NOT NULL
+      ),
+      sm_agg AS (
+        SELECT
+          ingredient_id,
+          round(percentile_cont(0.5) WITHIN GROUP (ORDER BY norm_price)::numeric, 0) AS sm_median,
+          round(min(norm_price)::numeric, 0) AS sm_min,
+          (array_agg(store_name ORDER BY norm_price ASC))[1] AS cheapest_store,
+          count(DISTINCT store_name)::int AS store_count,
+          count(*)::int AS product_count,
+          max(norm_unit) AS sm_unit
+        FROM sm_norm
+        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
+        GROUP BY ingredient_id
+      )
+      SELECT
+        i.id::text AS id,
+        i.name,
+        trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+        d.dcs_price,
+        d.dcs_unit,
+        s.sm_median,
+        s.sm_min,
+        s.cheapest_store,
+        coalesce(s.store_count, 0)::int AS store_count,
+        coalesce(s.product_count, 0)::int AS product_count,
+        coalesce(s.sm_unit, d.dcs_unit, 'kg') AS unit
+      FROM foodrepo.ingredients i
+      LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
+      LEFT JOIN sm_agg s ON s.ingredient_id = i.id
+      WHERE (d.dcs_price IS NOT NULL OR s.sm_min IS NOT NULL)
+        AND (
+          lower(trim(i.name)) = ANY(ARRAY[${sql.join(
+            cfg.includeNames.map((n) => sql`${n}`),
+            sql`, `,
+          )}])
+          OR coalesce(i.part_of::text, '') ~* ${cfg.partOfRegex}
+        )
+      ORDER BY (CASE WHEN d.dcs_price IS NOT NULL THEN 1 ELSE 0 END) DESC,
+               coalesce(s.store_count, 0) DESC,
+               coalesce(s.product_count, 0) DESC,
+               i.name ASC
+      LIMIT 80
+    `);
+
+    const rows = (
+      Array.isArray(result)
+        ? result
+        : ((result as { rows?: unknown[] }).rows ?? [])
+    ) as Array<Record<string, unknown>>;
+
+    return {
+      category: slug,
+      title: cfg.title,
+      updatedAt: new Date().toISOString(),
+      items: rows.map((r) => ({
+        id: String(r.id),
+        name: String(r.name),
+        slug: String(r.slug),
+        unit: String(r.unit || "kg"),
+        openMarketPrice: r.dcs_price != null ? Number(r.dcs_price) : null,
+        supermarketMedian: r.sm_median != null ? Number(r.sm_median) : null,
+        cheapestSupermarketPrice: r.sm_min != null ? Number(r.sm_min) : null,
+        cheapestStore: r.cheapest_store ? String(r.cheapest_store) : null,
+        storeCount: Number(r.store_count || 0),
+        productCount: Number(r.product_count || 0),
+      })),
+    };
+  }
+
+  /**
+   * Live ingredient prices at a specific Sri Lankan supermarket chain
+   * compared against all 5 chains (Keells, Cargills, Arpico, SPAR, Glomark).
+   */
+  async getIngredientsByStore(storeSlug: string) {
+    const STORE_MAP: Record<string, string> = {
+      keells: "Keells",
+      cargills: "Cargills",
+      arpico: "Arpico",
+      spar: "SPAR",
+      glomark: "Glomark",
+    };
+
+    const storeName = STORE_MAP[storeSlug.trim().toLowerCase()];
+    if (!storeName) {
+      throw new NotFoundException(`Unknown supermarket chain: ${storeSlug}`);
+    }
+
+    const result = await db.execute(sql`
+      WITH sm_norm AS (
+        SELECT
+          m.matched_ingredients[1] AS ingredient_id,
+          i.name AS ingredient_name,
+          trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+          ps.name AS store_name,
+          p.name AS product_name,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('kg', 'kgs', 'kilogram') AND p.quantity >= 0.1 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('g', 'gm', 'gms', 'gram', 'grams') AND p.quantity >= 25 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('l', 'lt', 'ltr', 'liter', 'litre', 'liters', 'litres') AND p.quantity >= 0.1 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('ml', 'mls') AND p.quantity >= 100 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc') AND lower(trim(i.name)) IN ('egg', 'coconut') AND p.quantity >= 1 THEN p.price / p.quantity
+            ELSE NULL
+          END AS norm_price,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('l', 'lt', 'ltr', 'liter', 'litre', 'liters', 'litres', 'ml', 'mls') THEN 'L'
+            WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc') AND lower(trim(i.name)) IN ('egg', 'coconut') THEN 'each'
+            ELSE 'kg'
+          END AS norm_unit
+        FROM foodrepo.products p
+        JOIN foodrepo.mappings m ON m.product_id = p.id
+        JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE ps.channel = 'supermarket'
+          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark')
+          AND array_length(m.matched_ingredients, 1) = 1
+          AND p.price > 0
+          AND p.unit IS NOT NULL
+      ),
+      per_store AS (
+        SELECT
+          ingredient_id,
+          ingredient_name,
+          slug,
+          store_name,
+          round(min(norm_price)::numeric, 0) AS store_min,
+          (array_agg(product_name ORDER BY norm_price ASC))[1] AS best_product,
+          max(norm_unit) AS unit,
+          count(*)::int AS sku_count
+        FROM sm_norm
+        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
+        GROUP BY ingredient_id, ingredient_name, slug, store_name
+      ),
+      market_bench AS (
+        SELECT
+          ingredient_id,
+          min(store_min) AS market_min,
+          round(percentile_cont(0.5) WITHIN GROUP (ORDER BY store_min)::numeric, 0) AS market_median,
+          (array_agg(store_name ORDER BY store_min ASC))[1] AS cheapest_store,
+          count(DISTINCT store_name)::int AS store_count
+        FROM per_store
+        GROUP BY ingredient_id
+      )
+      SELECT
+        ps.ingredient_id::text AS id,
+        ps.ingredient_name AS name,
+        ps.slug,
+        ps.store_min AS store_price,
+        ps.best_product AS store_product_name,
+        ps.unit,
+        ps.sku_count,
+        mb.market_min,
+        mb.market_median,
+        mb.cheapest_store,
+        mb.store_count,
+        (ps.store_min <= mb.market_min) AS is_cheapest,
+        round(((ps.store_min - mb.market_median) / NULLIF(mb.market_median, 0) * 100)::numeric, 1) AS diff_vs_median_pct
+      FROM per_store ps
+      JOIN market_bench mb ON mb.ingredient_id = ps.ingredient_id
+      WHERE ps.store_name = ${storeName}
+        AND mb.store_count >= 2
+      ORDER BY (ps.store_min <= mb.market_min) DESC,
+               mb.store_count DESC,
+               ps.sku_count DESC,
+               ps.ingredient_name ASC
+      LIMIT 120
+    `);
+
+    const rows = (
+      Array.isArray(result)
+        ? result
+        : ((result as { rows?: unknown[] }).rows ?? [])
+    ) as Array<Record<string, unknown>>;
+
+    const items = rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      slug: String(r.slug),
+      unit: String(r.unit || "kg"),
+      storePrice: Number(r.store_price),
+      storeProductName: String(r.store_product_name || ""),
+      skuCount: Number(r.sku_count || 0),
+      marketMinPrice: Number(r.market_min),
+      marketMedianPrice: Number(r.market_median),
+      cheapestStore: String(r.cheapest_store),
+      storeCount: Number(r.store_count || 0),
+      isCheapest: Boolean(r.is_cheapest),
+      diffVsMedianPct:
+        r.diff_vs_median_pct != null ? Number(r.diff_vs_median_pct) : 0,
+    }));
+
+    const cheapestWinsCount = items.filter((i) => i.isCheapest).length;
+    const avgDiffVsMarketPct =
+      items.length > 0
+        ? +(
+            items.reduce((acc, i) => acc + i.diffVsMedianPct, 0) / items.length
+          ).toFixed(1)
+        : 0;
+
+    return {
+      store: storeName,
+      slug: storeSlug.trim().toLowerCase(),
+      updatedAt: new Date().toISOString(),
+      summary: {
+        ingredientCount: items.length,
+        cheapestWinsCount,
+        avgDiffVsMarketPct,
+      },
+      items,
+    };
+  }
 }
 
 function mergeArrays(existing: any[] = [], incoming: any[] = []): string[] {

@@ -193,6 +193,43 @@ export class IngredientsController {
     return data;
   }
 
+  @Get("by-category/:category")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      "Live Sri Lanka ingredient prices (supermarket + DCS open market) grouped by culinary category",
+  })
+  async getIngredientsByCategory(
+    @Param("category") category: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const data =
+      await this.ingredientsService.getIngredientsByCategory(category);
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=1800, stale-while-revalidate=7200",
+    );
+    return data;
+  }
+
+  @Get("by-store/:store")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      "Live ingredient prices at a specific Sri Lankan supermarket chain compared against all 5 chains",
+  })
+  async getIngredientsByStore(
+    @Param("store") store: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const data = await this.ingredientsService.getIngredientsByStore(store);
+    res?.setHeader(
+      "Cache-Control",
+      "public, s-maxage=1800, stale-while-revalidate=7200",
+    );
+    return data;
+  }
+
   @Post()
   @UseGuards(AdminApiKeyGuard)
   @HttpCode(HttpStatus.CREATED)
