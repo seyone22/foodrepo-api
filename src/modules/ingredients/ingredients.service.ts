@@ -2396,7 +2396,7 @@ Use valid JSON only.`;
           d.dcs_price_kg IS NOT NULL
           OR (s.sm_median_kg IS NOT NULL AND s.sm_count >= 5 AND lower(trim(i.name)) IN (
             'soy chunk', 'peanut', 'egg', 'tuna', 'chicken', 'red lentil', 'lentil',
-            'chickpea', 'mung bean', 'milk powder', 'milk', 'curd', 'tofu', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'cheese', 'paneer', 'yogurt'
+            'chickpea', 'mung bean', 'milk powder', 'milk', 'curd', 'tofu', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'paneer', 'mozzarella cheese', 'cheddar', 'parmesan', 'yogurt'
           ))
         )
     `);
@@ -2416,6 +2416,9 @@ Use valid JSON only.`;
         lower.includes("milk") ||
         lower.includes("cheese") ||
         lower.includes("paneer") ||
+        lower.includes("cheddar") ||
+        lower.includes("mozzarella") ||
+        lower.includes("parmesan") ||
         lower.includes("yogurt") ||
         lower.includes("curd")
       ) {
