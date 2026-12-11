@@ -2157,6 +2157,10 @@ Use valid JSON only.`;
   }> {
     const safeLimit = Math.min(Math.max(Math.floor(limit), 5), 30);
 
+    // Defensive non-food product guard (in addition to requiring an active ingredient mapping)
+    const nonFoodPattern =
+      "(shampoo|conditioner|face\\s*pack|foot\\s*soak|body\\s*wash|hand\\s*wash|face\\s*wash|lotion|moisturiz|sunscreen|deodorant|perfume|cologne|toothpaste|toothbrush|mouthwash|incense|garbage\\s*bag|trash\\s*bag|pencil|marker|drawing\\s*book|exercise\\s*book|notebook|stationery|detergent|bleach|dishwash|fabric\\s*softener|laundry|soap\\b|diaper|pampers|sanitary|sanitizer|cat\\s*food|dog\\s*food|pet\\s*food|meow|kitbiz|whiskas|pedigree|toilet\\s*paper|facial\\s*tissue|mosquito|repellent|air\\s*freshener|scourer|broom|battery|batteries)";
+
     const moversResult = await db.execute(sql`
       WITH prev_prices AS (
         SELECT DISTINCT ON (ph.product_id)
@@ -2193,11 +2197,12 @@ Use valid JSON only.`;
       FROM foodrepo.products p
       JOIN prev_prices pp ON pp.product_id = p.id
       JOIN foodrepo.price_sources ps ON ps.id = p.source_id
-      LEFT JOIN product_ing pi ON pi.product_id = p.id
+      INNER JOIN product_ing pi ON pi.product_id = p.id
       WHERE p.price > 20
         AND pp.prev_price > 20
         AND p.price <> pp.prev_price
         AND ABS((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) BETWEEN 0.05 AND 3.0
+        AND p.name !~* ${nonFoodPattern}
     `);
 
     const moverRows = (
@@ -2220,16 +2225,39 @@ Use valid JSON only.`;
       quantity: r.quantity != null ? Number(r.quantity) : null,
     });
 
-    const mappedMovers = moverRows.map(mapMover);
-    const drops = mappedMovers
-      .filter((m) => m.pctChange <= -5)
-      .sort((a, b) => a.pctChange - b.pctChange)
-      .slice(0, safeLimit);
+    // Cap at max 2 SKUs per canonical ingredient so a single chain promo (e.g. 12 water bottles) doesn't crowd the list
+    const diversifyByIngredient = <T extends { ingredientId: string | null }>(
+      list: T[],
+      maxTotal: number,
+      maxPerIngredient = 2,
+    ): T[] => {
+      const counts = new Map<string, number>();
+      const out: T[] = [];
+      for (const item of list) {
+        const key = item.ingredientId ?? `unmapped-${out.length}`;
+        const seen = counts.get(key) ?? 0;
+        if (seen >= maxPerIngredient) continue;
+        counts.set(key, seen + 1);
+        out.push(item);
+        if (out.length >= maxTotal) break;
+      }
+      return out;
+    };
 
-    const spikes = mappedMovers
-      .filter((m) => m.pctChange >= 5)
-      .sort((a, b) => b.pctChange - a.pctChange)
-      .slice(0, safeLimit);
+    const mappedMovers = moverRows.map(mapMover);
+    const drops = diversifyByIngredient(
+      mappedMovers
+        .filter((m) => m.pctChange <= -5)
+        .sort((a, b) => a.pctChange - b.pctChange),
+      safeLimit,
+    );
+
+    const spikes = diversifyByIngredient(
+      mappedMovers
+        .filter((m) => m.pctChange >= 5)
+        .sort((a, b) => b.pctChange - a.pctChange),
+      safeLimit,
+    );
 
     // Biggest same-ingredient price spreads across supermarkets
     const todayData = await this.getPricesToday(40);
