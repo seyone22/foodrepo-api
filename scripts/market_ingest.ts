@@ -6,6 +6,10 @@ import {
   getRecentDcsWeekCodes,
   parseDcsWeeklyPdf,
 } from "../src/common/utils/dcs-pdf-parser";
+import {
+  getRecentCbslReportCandidates,
+  parseCbslDailyPdf,
+} from "../src/common/utils/cbsl-pdf-parser";
 
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
@@ -20,6 +24,8 @@ if (!connectionString) {
 
 const IS_DRY_RUN = process.argv.includes("--dry-run");
 const UA = "Mozilla/5.0 (compatible; FoodRepoMarketIngest/1.0; +https://food.seyone.dev)";
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 const sql = postgres(connectionString, { ssl: "require", max: 3 });
 
@@ -193,11 +199,18 @@ const SL_RULES: Array<[RegExp, string[]]> = [
   [/betel/i, ["betel leaf"]],
 ];
 
-async function fetchWithTimeout(url: string, timeoutMs = 25_000): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 25_000,
+  userAgent = UA,
+): Promise<Response> {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: c.signal, headers: { "User-Agent": UA } });
+    const res = await fetch(url, {
+      signal: c.signal,
+      headers: { "User-Agent": userAgent },
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
     return res;
   } finally {
@@ -247,6 +260,18 @@ async function run() {
     return null;
   }
 
+  const existingMappingsRows = await sql`
+    SELECT source_id, raw_name, ingredient_id, method
+    FROM foodrepo.market_commodity_mappings
+    WHERE ingredient_id IS NOT NULL
+  `;
+  const existingMappings = new Map<string, { ingredientId: string; method: string }>(
+    existingMappingsRows.map((r: any) => [
+      `${r.source_id}|${r.raw_name}`,
+      { ingredientId: r.ingredient_id, method: r.method || "curated" },
+    ]),
+  );
+
   const pendingMappings = new Map<string, any>();
   const allObs: any[] = [];
   const seenKeys = new Set<string>();
@@ -256,7 +281,10 @@ async function run() {
   function registerMapping(sourceId: string, rawName: string, rawCategory: string | null, explicitUnit?: string) {
     const k = `${sourceId}|${rawName}`;
     if (pendingMappings.has(k)) return pendingMappings.get(k);
-    const hit = resolveIngredient(rawName);
+    const existing = existingMappings.get(k);
+    const hit = existing
+      ? { id: existing.ingredientId, method: existing.method }
+      : resolveIngredient(rawName);
     const u = detectUnit(rawName, explicitUnit);
     const rec = {
       sourceId,
@@ -595,6 +623,83 @@ async function run() {
     console.error("[DEA] Failed:", err.message);
   }
 
+  // ------------------------------------------------------------------
+  // 5. CBSL Daily Price Report PDF (Pettah, Dambulla, Narahenpita,
+  //    Marandagahamula, Peliyagoda Fish, Negombo Fish)
+  // ------------------------------------------------------------------
+  try {
+    const srcId = sourceByName.get("CBSL Daily Price Report")!;
+    const candidates = getRecentCbslReportCandidates(7);
+    let pdfsParsed = 0;
+    let count = 0;
+    let latestDate = "";
+
+    for (const cand of candidates) {
+      if (pdfsParsed >= 3) break;
+      try {
+        const res = await fetchWithTimeout(cand.url, 25_000, BROWSER_UA);
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("application/pdf")) continue;
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 10_000) continue;
+
+        const parsed = await parseCbslDailyPdf(buf);
+        if (parsed.observations.length === 0) continue;
+
+        const priceDate = parsed.reportDate || cand.isoDate;
+        pdfsParsed++;
+        if (priceDate > latestDate) latestDate = priceDate;
+
+        for (const obs of parsed.observations) {
+          const mktId = marketBySlug.get(obs.marketSlug);
+          if (!mktId) continue;
+          const m = registerMapping(srcId, obs.item, obs.category, obs.unit);
+          pushObs({
+            ingredient_id: m.ingredientId,
+            mapping_id: null,
+            market_id: mktId,
+            source_id: srcId,
+            trade_type: obs.tradeType,
+            period_type: "daily",
+            price_date: priceDate,
+            period_label: null,
+            raw_item_name: obs.item,
+            variety: null,
+            grade: null,
+            origin_type: m.originType,
+            unit: m.canonicalUnit,
+            price_min: null,
+            price_max: null,
+            price_avg: obs.priceToday,
+            price_median: null,
+            normalized_price: +(obs.priceToday * m.multiplier).toFixed(2),
+            currency: "LKR",
+            change_1d_pct: obs.change1dPct,
+            change_wow_pct: null,
+            change_yoy_pct: null,
+            sample_count: 1,
+            confidence_score: 1.0,
+          });
+          count++;
+        }
+      } catch {
+        // Weekend / holiday / not yet published today — skip cleanly
+      }
+    }
+
+    if (count === 0) {
+      throw new Error("No CBSL Daily Price Report PDFs found in the last 7 days");
+    }
+    sourceStats.cbsl_daily = { rows: count, latestDate };
+    touchedSources.push(srcId);
+    console.log(
+      `[CBSL Daily] Parsed ${pdfsParsed} PDFs -> staged ${count} rows (latest: ${latestDate})`,
+    );
+  } catch (err: any) {
+    sourceStats.cbsl_daily = { rows: 0, error: err.message };
+    console.error("[CBSL Daily] Failed:", err.message);
+  }
+
   const failedCount = Object.values(sourceStats).filter((s) => s.error).length;
   const totalSources = Object.keys(sourceStats).length;
   const auditStatus =
@@ -653,6 +758,7 @@ async function run() {
         price_avg = EXCLUDED.price_avg,
         price_median = EXCLUDED.price_median,
         normalized_price = EXCLUDED.normalized_price,
+        change_1d_pct = COALESCE(EXCLUDED.change_1d_pct, foodrepo.market_prices.change_1d_pct),
         change_wow_pct = COALESCE(EXCLUDED.change_wow_pct, foodrepo.market_prices.change_wow_pct),
         updated_at = NOW()
     `;
