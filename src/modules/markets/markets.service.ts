@@ -266,7 +266,11 @@ export class MarketsService {
       baseConditions.push(eq(markets.slug, query.marketSlug));
     }
 
-    // 1. Latest observation per (market, tradeType, source)
+    // 1. Latest observation per (market, tradeType, source) — strictly within last 45 days
+    // so archived historical WFP markets (e.g. 2020/2023) never mix with live current prices.
+    const latestCutoffDate = new Date(Date.now() - 45 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
     const latestRows = await db
       .selectDistinctOn(
         [marketPrices.marketId, marketPrices.tradeType, marketPrices.sourceId],
@@ -300,7 +304,7 @@ export class MarketsService {
       .from(marketPrices)
       .innerJoin(markets, eq(markets.id, marketPrices.marketId))
       .innerJoin(priceSources, eq(priceSources.id, marketPrices.sourceId))
-      .where(and(...baseConditions))
+      .where(and(...baseConditions, gte(marketPrices.priceDate, latestCutoffDate)))
       .orderBy(
         marketPrices.marketId,
         marketPrices.tradeType,
