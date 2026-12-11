@@ -2297,7 +2297,9 @@ Use valid JSON only.`;
       "coriander",
       "coriander seed",
       "fenugreek",
+      "fenugreek seed",
       "fennel",
+      "fennel seed",
       "garlic",
       "ginger",
       "turmeric",
@@ -2347,6 +2349,8 @@ Use valid JSON only.`;
           CASE
             WHEN lower(trim(p.unit)) IN ('kg', 'kgs', 'kilogram') AND p.quantity >= 0.2 THEN p.price / p.quantity
             WHEN lower(trim(p.unit)) IN ('g', 'gm', 'gms', 'gram', 'grams') AND p.quantity >= 50 THEN (p.price / p.quantity) * 1000.0
+            WHEN lower(trim(p.unit)) IN ('l', 'lt', 'ltr', 'liter', 'litre', 'liters', 'litres') AND p.quantity >= 0.2 THEN p.price / p.quantity
+            WHEN lower(trim(p.unit)) IN ('ml', 'mls') AND p.quantity >= 100 THEN (p.price / p.quantity) * 1000.0
             WHEN lower(trim(p.unit)) IN ('each', 'unit', 'pcs', 'pc', 'pack') AND lower(trim(i.name)) = 'egg' AND p.quantity >= 1
               THEN (p.price / p.quantity) * (1000.0 / 55.0)
             ELSE NULL
@@ -2383,7 +2387,7 @@ Use valid JSON only.`;
       JOIN foodrepo.usda_foods u ON u.fdc_id = i.fdc_id
       LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
       LEFT JOIN latest_sm s ON s.ingredient_id = i.id
-      WHERE u.protein_g >= 10
+      WHERE (u.protein_g >= 10 OR lower(trim(i.name)) IN ('milk', 'curd', 'tofu', 'yogurt'))
         AND lower(trim(i.name)) <> ALL(ARRAY[${sql.join(
           excludedSpices.map((s) => sql`${s}`),
           sql`, `,
@@ -2392,7 +2396,7 @@ Use valid JSON only.`;
           d.dcs_price_kg IS NOT NULL
           OR (s.sm_median_kg IS NOT NULL AND s.sm_count >= 5 AND lower(trim(i.name)) IN (
             'soy chunk', 'peanut', 'egg', 'tuna', 'chicken', 'red lentil', 'lentil',
-            'chickpea', 'mung bean', 'milk powder', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'cheese', 'paneer', 'yogurt'
+            'chickpea', 'mung bean', 'milk powder', 'milk', 'curd', 'tofu', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'cheese', 'paneer', 'yogurt'
           ))
         )
     `);
@@ -2431,6 +2435,14 @@ Use valid JSON only.`;
         lower.includes("sprat") ||
         lower.includes("anchovy") ||
         lower.includes("sardine") ||
+        lower.includes("mullet") ||
+        lower.includes("shark") ||
+        lower.includes("trevally") ||
+        lower.includes("herring") ||
+        lower.includes("salmon") ||
+        lower.includes("crab") ||
+        lower.includes("squid") ||
+        lower.includes("cuttlefish") ||
         lower.includes("meat")
       ) {
         return "Animal";
@@ -2447,8 +2459,17 @@ Use valid JSON only.`;
       if (lower.includes("maldive fish")) {
         return "Dehydrated fish (high sodium) — typically eaten in small condiment portions rather than as a primary serving.";
       }
+      if (lower === "sprat") {
+        return "Dried sprats (haalmassa) — high protein density per 100g dry weight.";
+      }
       if (lower === "egg") {
         return "Normalized using a standard ~55g Sri Lankan egg (~6.1g protein per egg).";
+      }
+      if (lower === "milk") {
+        return "Fresh/UHT liquid milk normalized per litre (~32g protein per 1L).";
+      }
+      if (lower === "curd") {
+        return "Traditional Sri Lankan curd normalized per kg (~35g protein per 1kg).";
       }
       if (lower.includes("soy chunk") || lower.includes("soya")) {
         return "Dry weight (TVP / Soya Meat) — expands ~3x when rehydrated; complete plant protein.";
