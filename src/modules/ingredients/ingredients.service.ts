@@ -2805,18 +2805,33 @@ Use valid JSON only.`;
           AND p.price > 0
           AND p.unit IS NOT NULL
       ),
+      sm_valid AS (
+        SELECT * FROM sm_norm
+        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
+      ),
+      sm_dominant_unit AS (
+        SELECT DISTINCT ON (ingredient_id)
+          ingredient_id,
+          norm_unit
+        FROM (
+          SELECT ingredient_id, norm_unit, count(*)::int AS cnt
+          FROM sm_valid
+          GROUP BY ingredient_id, norm_unit
+        ) u
+        ORDER BY ingredient_id, cnt DESC, norm_unit ASC
+      ),
       sm_agg AS (
         SELECT
-          ingredient_id,
-          round(percentile_cont(0.5) WITHIN GROUP (ORDER BY norm_price)::numeric, 0) AS sm_median,
-          round(min(norm_price)::numeric, 0) AS sm_min,
-          (array_agg(store_name ORDER BY norm_price ASC))[1] AS cheapest_store,
-          count(DISTINCT store_name)::int AS store_count,
+          sv.ingredient_id,
+          round(percentile_cont(0.5) WITHIN GROUP (ORDER BY sv.norm_price)::numeric, 0) AS sm_median,
+          round(min(sv.norm_price)::numeric, 0) AS sm_min,
+          (array_agg(sv.store_name ORDER BY sv.norm_price ASC))[1] AS cheapest_store,
+          count(DISTINCT sv.store_name)::int AS store_count,
           count(*)::int AS product_count,
-          max(norm_unit) AS sm_unit
-        FROM sm_norm
-        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
-        GROUP BY ingredient_id
+          du.norm_unit AS sm_unit
+        FROM sm_valid sv
+        JOIN sm_dominant_unit du ON du.ingredient_id = sv.ingredient_id AND du.norm_unit = sv.norm_unit
+        GROUP BY sv.ingredient_id, du.norm_unit
       )
       SELECT
         i.id::text AS id,
@@ -2926,20 +2941,35 @@ Use valid JSON only.`;
           AND p.price > 0
           AND p.unit IS NOT NULL
       ),
+      sm_valid AS (
+        SELECT * FROM sm_norm
+        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
+      ),
+      sm_dominant_unit AS (
+        SELECT DISTINCT ON (ingredient_id)
+          ingredient_id,
+          norm_unit
+        FROM (
+          SELECT ingredient_id, norm_unit, count(*)::int AS cnt
+          FROM sm_valid
+          GROUP BY ingredient_id, norm_unit
+        ) u
+        ORDER BY ingredient_id, cnt DESC, norm_unit ASC
+      ),
       per_store AS (
         SELECT
-          ingredient_id,
-          ingredient_name,
-          slug,
-          max(image_url) AS image_url,
-          store_name,
-          round(min(norm_price)::numeric, 0) AS store_min,
-          (array_agg(product_name ORDER BY norm_price ASC))[1] AS best_product,
-          max(norm_unit) AS unit,
+          sv.ingredient_id,
+          sv.ingredient_name,
+          sv.slug,
+          max(sv.image_url) AS image_url,
+          sv.store_name,
+          round(min(sv.norm_price)::numeric, 0) AS store_min,
+          (array_agg(sv.product_name ORDER BY sv.norm_price ASC))[1] AS best_product,
+          du.norm_unit AS unit,
           count(*)::int AS sku_count
-        FROM sm_norm
-        WHERE norm_price IS NOT NULL AND norm_price > 20 AND norm_price < 30000
-        GROUP BY ingredient_id, ingredient_name, slug, store_name
+        FROM sm_valid sv
+        JOIN sm_dominant_unit du ON du.ingredient_id = sv.ingredient_id AND du.norm_unit = sv.norm_unit
+        GROUP BY sv.ingredient_id, sv.ingredient_name, sv.slug, sv.store_name, du.norm_unit
       ),
       market_bench AS (
         SELECT
