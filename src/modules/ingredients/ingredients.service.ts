@@ -2950,11 +2950,9 @@ Use valid JSON only.`;
       JOIN market_bench mb ON mb.ingredient_id = ps.ingredient_id
       WHERE ps.store_name = ${storeName}
         AND mb.store_count >= 2
-      ORDER BY (ps.store_min <= mb.market_min) DESC,
-               mb.store_count DESC,
+      ORDER BY mb.store_count DESC,
                ps.sku_count DESC,
                ps.ingredient_name ASC
-      LIMIT 120
     `);
 
     const rows = (
@@ -2963,7 +2961,7 @@ Use valid JSON only.`;
         : ((result as { rows?: unknown[] }).rows ?? [])
     ) as Array<Record<string, unknown>>;
 
-    const items = rows.map((r) => ({
+    const allItems = rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
       slug: String(r.slug),
@@ -2980,11 +2978,13 @@ Use valid JSON only.`;
         r.diff_vs_median_pct != null ? Number(r.diff_vs_median_pct) : 0,
     }));
 
-    const cheapestWinsCount = items.filter((i) => i.isCheapest).length;
+    // Compute true unbiased store summary across ALL multi-store ingredients (not a LIMIT 120 slice)
+    const cheapestWinsCount = allItems.filter((i) => i.isCheapest).length;
     const avgDiffVsMarketPct =
-      items.length > 0
+      allItems.length > 0
         ? +(
-            items.reduce((acc, i) => acc + i.diffVsMedianPct, 0) / items.length
+            allItems.reduce((acc, i) => acc + i.diffVsMedianPct, 0) /
+            allItems.length
           ).toFixed(1)
         : 0;
 
@@ -2993,11 +2993,11 @@ Use valid JSON only.`;
       slug: storeSlug.trim().toLowerCase(),
       updatedAt: new Date().toISOString(),
       summary: {
-        ingredientCount: items.length,
+        ingredientCount: allItems.length,
         cheapestWinsCount,
         avgDiffVsMarketPct,
       },
-      items,
+      items: allItems.slice(0, 120),
     };
   }
 }
