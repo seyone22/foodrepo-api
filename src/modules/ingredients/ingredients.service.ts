@@ -81,6 +81,7 @@ const ingredientColumns = {
   partOf: ingredients.partOf,
   derivatives: ingredients.derivatives,
   varieties: ingredients.varieties,
+  defaultVarietyId: ingredients.defaultVarietyId,
   usedIn: ingredients.usedIn,
   substitutes: ingredients.substitutes,
   pairsWith: ingredients.pairsWith,
@@ -1861,7 +1862,16 @@ Use valid JSON only.`;
           i.id,
           i.name,
           trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
-          i.image->>'url' AS image_url
+          i.image->>'url' AS image_url,
+          COALESCE(
+            CASE
+              WHEN EXISTS (SELECT 1 FROM foodrepo.mappings md WHERE i.id = ANY(md.matched_ingredients))
+                THEN i.id
+              ELSE NULL
+            END,
+            i.default_variety_id,
+            i.id
+          ) AS effective_ingredient_id
         FROM foodrepo.ingredients i
         WHERE lower(trim(i.name)) = ANY(ARRAY[${sql.join(
           stapleNames.map((n) => sql`${n}`),
@@ -1900,7 +1910,7 @@ Use valid JSON only.`;
             ELSE NULL
           END AS norm_unit
         FROM staple_ingredients si
-        JOIN foodrepo.mappings m ON si.id = ANY(m.matched_ingredients)
+        JOIN foodrepo.mappings m ON si.effective_ingredient_id = ANY(m.matched_ingredients)
         JOIN foodrepo.products p ON p.id = m.product_id
         JOIN foodrepo.price_sources ps ON ps.id = p.source_id
         WHERE p.price IS NOT NULL AND p.price > 0
@@ -2475,12 +2485,13 @@ Use valid JSON only.`;
         round(u.protein_g::numeric, 1) AS protein_g,
         round(u.calories_kcal::numeric, 0) AS calories_kcal,
         round(d.dcs_price_kg::numeric, 0) AS dcs_price_kg,
-        round(s.sm_median_kg::numeric, 0) AS sm_median_kg,
-        coalesce(s.sm_count, 0)::int AS sm_count
+        round(coalesce(s.sm_median_kg, sv.sm_median_kg)::numeric, 0) AS sm_median_kg,
+        coalesce(s.sm_count, sv.sm_count, 0)::int AS sm_count
       FROM foodrepo.ingredients i
       JOIN foodrepo.usda_foods u ON u.fdc_id = i.fdc_id
       LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
       LEFT JOIN latest_sm s ON s.ingredient_id = i.id
+      LEFT JOIN latest_sm sv ON sv.ingredient_id = i.default_variety_id
       WHERE (u.protein_g >= 10 OR lower(trim(i.name)) IN ('milk', 'curd', 'tofu', 'yogurt'))
         AND lower(trim(i.name)) <> ALL(ARRAY[${sql.join(
           excludedSpices.map((s) => sql`${s}`),
@@ -2488,7 +2499,7 @@ Use valid JSON only.`;
         )}])
         AND (
           d.dcs_price_kg IS NOT NULL
-          OR (s.sm_median_kg IS NOT NULL AND s.sm_count >= 5 AND lower(trim(i.name)) IN (
+          OR (coalesce(s.sm_median_kg, sv.sm_median_kg) IS NOT NULL AND coalesce(s.sm_count, sv.sm_count, 0) >= 5 AND lower(trim(i.name)) IN (
             'soy chunk', 'peanut', 'egg', 'chicken', 'red lentil', 'lentil',
             'chickpea', 'mung bean', 'milk powder', 'milk', 'curd', 'tofu', 'canned fish', 'mackerel', 'beef', 'mutton', 'pork', 'prawn', 'shrimp', 'cashew', 'almond', 'paneer', 'mozzarella cheese', 'cheddar', 'parmesan', 'yogurt'
           ))
@@ -2814,16 +2825,17 @@ Use valid JSON only.`;
         i.image->>'url' AS image_url,
         d.dcs_price,
         d.dcs_unit,
-        s.sm_median,
-        s.sm_min,
-        s.cheapest_store,
-        coalesce(s.store_count, 0)::int AS store_count,
-        coalesce(s.product_count, 0)::int AS product_count,
-        coalesce(s.sm_unit, d.dcs_unit, 'kg') AS unit
+        coalesce(s.sm_median, sv.sm_median) AS sm_median,
+        coalesce(s.sm_min, sv.sm_min) AS sm_min,
+        coalesce(s.cheapest_store, sv.cheapest_store) AS cheapest_store,
+        coalesce(s.store_count, sv.store_count, 0)::int AS store_count,
+        coalesce(s.product_count, sv.product_count, 0)::int AS product_count,
+        coalesce(s.sm_unit, sv.sm_unit, d.dcs_unit, 'kg') AS unit
       FROM foodrepo.ingredients i
       LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
       LEFT JOIN sm_agg s ON s.ingredient_id = i.id
-      WHERE (d.dcs_price IS NOT NULL OR s.sm_min IS NOT NULL)
+      LEFT JOIN sm_agg sv ON sv.ingredient_id = i.default_variety_id
+      WHERE (d.dcs_price IS NOT NULL OR coalesce(s.sm_min, sv.sm_min) IS NOT NULL)
         AND (
           lower(trim(i.name)) = ANY(ARRAY[${sql.join(
             cfg.includeNames.map((n) => sql`${n}`),
@@ -2832,8 +2844,8 @@ Use valid JSON only.`;
           OR coalesce(i.part_of::text, '') ~* ${cfg.partOfRegex}
         )
       ORDER BY (CASE WHEN d.dcs_price IS NOT NULL THEN 1 ELSE 0 END) DESC,
-               coalesce(s.store_count, 0) DESC,
-               coalesce(s.product_count, 0) DESC,
+               coalesce(s.store_count, sv.store_count, 0) DESC,
+               coalesce(s.product_count, sv.product_count, 0) DESC,
                i.name ASC
       LIMIT 80
     `);

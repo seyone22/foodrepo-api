@@ -179,6 +179,7 @@ export const ingredients = foodrepo.table("ingredients", {
   varieties: jsonb("varieties")
     .$type<IngredientLink[]>()
     .default([]),
+  defaultVarietyId: uuid("default_variety_id"),
   usedIn: text("used_in").array(),
   substitutes: jsonb("substitutes")
     .$type<IngredientLink[]>()
