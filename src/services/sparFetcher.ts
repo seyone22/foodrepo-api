@@ -128,8 +128,26 @@ export class SparFetcher extends SupermarketFetcher {
       );
     }
 
+    const extractWeightTier = (title?: string | null): string | null => {
+      if (!title) return null;
+      const parts = String(title)
+        .split("/")
+        .map((s) => s.trim());
+      return parts.length >= 2 ? parts[parts.length - 1].toLowerCase() : null;
+    };
+
+    // Keep a consistent weight tier (e.g. "/ 1000" = 1 kg) across branches so one branch
+    // running out of stock never causes the scraper to jump to a 500g/250g variant and log a fake -50% crash.
+    const defaultTier = extractWeightTier(raw.variants?.[0]?.title);
     const variant =
-      raw.variants?.find((v: { available: any }) => v.available) ||
+      (defaultTier
+        ? raw.variants?.find(
+            (v: { title?: string; available?: boolean }) =>
+              v.available && extractWeightTier(v.title) === defaultTier,
+          )
+        : null) ||
+      (defaultTier ? raw.variants?.[0] : null) ||
+      raw.variants?.find((v: { available?: boolean }) => v.available) ||
       raw.variants?.[0];
 
     const imageUrl =
@@ -145,12 +163,18 @@ export class SparFetcher extends SupermarketFetcher {
         ? parseFloat(variant.compare_at_price)
         : null;
 
+    const tierGrams =
+      defaultTier && /^\d+(?:\.\d+)?$/.test(defaultTier)
+        ? parseFloat(defaultTier)
+        : null;
     const quantity = variant?.grams
       ? variant.grams
-      : raw.quantity
-        ? Number(raw.quantity)
-        : 1;
-    const unit = variant?.grams ? "g" : raw.unit || null;
+      : tierGrams && tierGrams > 0
+        ? tierGrams
+        : raw.quantity
+          ? Number(raw.quantity)
+          : 1;
+    const unit = variant?.grams || (tierGrams && tierGrams > 0) ? "g" : raw.unit || null;
 
     return {
       name: raw.title,
