@@ -179,7 +179,25 @@ async function processAndUpsert(
                 THEN excluded.quantity
               ELSE ${products.quantity}
             END`,
-            price: sql`excluded.price`,
+            // Guard against variant/pack-size flips (e.g. 1000g -> 500g at same Rs./kg):
+            // If unit matches a mass/volume unit, quantity changed, and per-unit price is within +/-8%,
+            // rescale incoming price to the existing quantity so price history stays apples-to-apples.
+            price: sql`CASE
+              WHEN ${products.unit} IS NOT NULL
+                AND excluded.unit IS NOT NULL
+                AND lower(trim(${products.unit})) = lower(trim(excluded.unit))
+                AND lower(trim(${products.unit})) IN ('g', 'kg', 'ml', 'l')
+                AND coalesce(${products.quantity}, 0) > 0
+                AND coalesce(excluded.quantity, 0) > 0
+                AND ${products.quantity} <> excluded.quantity
+                AND ${products.price} > 0
+                AND excluded.price > 0
+                AND ABS(
+                  ((excluded.price / excluded.quantity) / (${products.price} / ${products.quantity})) - 1
+                ) <= 0.08
+              THEN ROUND(((excluded.price / excluded.quantity) * ${products.quantity})::numeric, 2)::double precision
+              ELSE excluded.price
+            END`,
             mrp: sql`excluded.mrp`,
             currency: sql`excluded.currency`,
             url: sql`excluded.url`,
@@ -201,14 +219,28 @@ async function processAndUpsert(
             updatedAt: new Date(),
           },
         })
-        .returning({ id: products.id, externalId: products.externalId });
+        .returning({
+          id: products.id,
+          externalId: products.externalId,
+          price: products.price,
+          quantity: products.quantity,
+          unit: products.unit,
+        });
 
       upsertCount += upsertedRows.length;
 
-      const idMap = new Map<string, string>();
+      const upsertedMap = new Map<
+        string,
+        { id: string; price: number; quantity: number | null; unit: string | null }
+      >();
       for (const row of upsertedRows) {
         if (row.externalId) {
-          idMap.set(row.externalId, row.id);
+          upsertedMap.set(row.externalId, {
+            id: row.id,
+            price: row.price,
+            quantity: row.quantity,
+            unit: row.unit,
+          });
         }
       }
 
@@ -216,20 +248,22 @@ async function processAndUpsert(
       const stockBatch: any[] = [];
 
       for (const scraped of chunk) {
-        const dbId = idMap.get(scraped.externalId);
-        if (!dbId) continue;
+        const upserted = upsertedMap.get(scraped.externalId);
+        if (!upserted) continue;
 
-        if (scraped.price !== undefined && scraped.price > 0) {
+        if (upserted.price !== undefined && upserted.price > 0) {
           priceBatch.push({
-            productId: dbId,
-            price: scraped.price,
+            productId: upserted.id,
+            price: upserted.price,
+            quantity: upserted.quantity ?? scraped.quantity ?? null,
+            unit: upserted.unit ?? scraped.unit ?? null,
             currency: scraped.currency || "LKR",
           });
         }
 
         if (scraped.stockInHand !== undefined && scraped.stockInHand !== null) {
           stockBatch.push({
-            productId: dbId,
+            productId: upserted.id,
             stock: scraped.stockInHand,
             averageDailySales: scraped.averageSale || null,
           });

@@ -2184,7 +2184,9 @@ Use valid JSON only.`;
       WITH prev_prices AS (
         SELECT DISTINCT ON (ph.product_id)
           ph.product_id,
-          ph.price AS prev_price
+          ph.price AS prev_price,
+          ph.quantity AS prev_qty,
+          ph.unit AS prev_unit
         FROM foodrepo.price_histories ph
         WHERE ph.timestamp <= NOW() - INTERVAL '6 days'
           AND ph.timestamp >= NOW() - INTERVAL '30 days'
@@ -2201,30 +2203,54 @@ Use valid JSON only.`;
         FROM foodrepo.mappings m
         JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
         WHERE m.matched_ingredients IS NOT NULL AND array_length(m.matched_ingredients, 1) > 0
+      ),
+      compared AS (
+        SELECT
+          p.id::text AS product_id,
+          p.name AS product_name,
+          p.url AS product_image_url,
+          ps.name AS store,
+          pi.ingredient_id::text AS ingredient_id,
+          pi.ingredient_name,
+          pi.ingredient_slug,
+          pi.ingredient_image_url,
+          p.price AS current_price,
+          CASE
+            WHEN pp.prev_qty IS NOT NULL AND pp.prev_qty > 0
+              AND p.quantity IS NOT NULL AND p.quantity > 0
+              AND pp.prev_unit IS NOT NULL AND p.unit IS NOT NULL
+              AND lower(trim(pp.prev_unit)) = lower(trim(p.unit))
+              AND pp.prev_qty <> p.quantity
+            THEN ROUND(((pp.prev_price / pp.prev_qty) * p.quantity)::numeric, 2)::double precision
+            ELSE pp.prev_price
+          END AS previous_price,
+          p.unit,
+          p.quantity
+        FROM foodrepo.products p
+        JOIN prev_prices pp ON pp.product_id = p.id
+        JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+        INNER JOIN product_ing pi ON pi.product_id = p.id
+        WHERE p.price > 20
+          AND pp.prev_price > 20
+          AND p.name !~* ${nonFoodPattern}
       )
       SELECT
-        p.id::text AS product_id,
-        p.name AS product_name,
-        p.url AS product_image_url,
-        ps.name AS store,
-        pi.ingredient_id::text AS ingredient_id,
-        pi.ingredient_name,
-        pi.ingredient_slug,
-        pi.ingredient_image_url,
-        p.price AS current_price,
-        pp.prev_price AS previous_price,
-        ROUND((((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) * 100)::numeric, 1) AS pct_change,
-        p.unit,
-        p.quantity
-      FROM foodrepo.products p
-      JOIN prev_prices pp ON pp.product_id = p.id
-      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
-      INNER JOIN product_ing pi ON pi.product_id = p.id
-      WHERE p.price > 20
-        AND pp.prev_price > 20
-        AND p.price <> pp.prev_price
-        AND ABS((p.price - pp.prev_price) / NULLIF(pp.prev_price, 0)) BETWEEN 0.05 AND 3.0
-        AND p.name !~* ${nonFoodPattern}
+        c.product_id,
+        c.product_name,
+        c.product_image_url,
+        c.store,
+        c.ingredient_id,
+        c.ingredient_name,
+        c.ingredient_slug,
+        c.ingredient_image_url,
+        c.current_price,
+        c.previous_price,
+        ROUND((((c.current_price - c.previous_price) / NULLIF(c.previous_price, 0)) * 100)::numeric, 1) AS pct_change,
+        c.unit,
+        c.quantity
+      FROM compared c
+      WHERE c.current_price <> c.previous_price
+        AND ABS((c.current_price - c.previous_price) / NULLIF(c.previous_price, 0)) BETWEEN 0.05 AND 3.0
     `);
 
     const moverRows = (

@@ -323,6 +323,8 @@ export const priceHistories = foodrepo.table(
       .references(() => products.id)
       .notNull(),
     price: doublePrecision("price").notNull(),
+    quantity: real("quantity"),
+    unit: text("unit"),
     currency: varchar("currency", { length: 3 }).default("LKR"),
     timestamp: timestamp("timestamp").defaultNow().notNull(),
   },
