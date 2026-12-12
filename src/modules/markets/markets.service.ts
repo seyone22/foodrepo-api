@@ -128,12 +128,143 @@ export class MarketsService {
       .limit(limit)
       .offset(offset);
 
+    // Enrich with latest-day item count, reporting cadence, and day-over-day price change vs previous session
+    const marketIds = rows.map((r) => r.id);
+    const statsByMarket = new Map<
+      string,
+      {
+        latestItemCount: number;
+        prevPriceDate: string | null;
+        cadence: string | null;
+        avgPctChange: number | null;
+        upCount: number;
+        downCount: number;
+        comparedCount: number;
+      }
+    >();
+
+    if (marketIds.length > 0) {
+      const statsResult = await db.execute(sql`
+        WITH dates AS (
+          SELECT
+            market_id,
+            price_date,
+            COUNT(*)::int AS item_count,
+            MIN(period_type::text) AS cadence,
+            ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY price_date DESC) AS rn
+          FROM foodrepo.market_prices
+          WHERE market_id IN (${sql.join(
+            marketIds.map((id) => sql`${id}::uuid`),
+            sql`, `,
+          )})
+          GROUP BY market_id, price_date
+        ),
+        latest_prev AS (
+          SELECT
+            d1.market_id,
+            d1.price_date AS latest_date,
+            d1.item_count AS latest_item_count,
+            d1.cadence,
+            CASE
+              WHEN d2.price_date IS NOT NULL AND (d1.price_date - d2.price_date) <= 14
+                THEN d2.price_date
+              ELSE NULL
+            END AS prev_date
+          FROM dates d1
+          LEFT JOIN dates d2 ON d2.market_id = d1.market_id AND d2.rn = 2
+          WHERE d1.rn = 1
+        ),
+        deltas AS (
+          SELECT
+            lp.market_id,
+            COUNT(*)::int AS compared_count,
+            ROUND(
+              AVG(
+                (
+                  (COALESCE(cur.price_avg, cur.price_min) - COALESCE(prev.price_avg, prev.price_min))
+                  / NULLIF(COALESCE(prev.price_avg, prev.price_min), 0)
+                ) * 100
+              )::numeric,
+              1
+            ) AS avg_pct_change,
+            COUNT(*) FILTER (
+              WHERE COALESCE(cur.price_avg, cur.price_min) > COALESCE(prev.price_avg, prev.price_min)
+            )::int AS up_count,
+            COUNT(*) FILTER (
+              WHERE COALESCE(cur.price_avg, cur.price_min) < COALESCE(prev.price_avg, prev.price_min)
+            )::int AS down_count
+          FROM latest_prev lp
+          JOIN foodrepo.market_prices cur
+            ON cur.market_id = lp.market_id
+            AND cur.price_date = lp.latest_date
+            AND COALESCE(cur.price_avg, cur.price_min) > 0
+          JOIN foodrepo.market_prices prev
+            ON prev.market_id = lp.market_id
+            AND prev.price_date = lp.prev_date
+            AND prev.trade_type = cur.trade_type
+            AND (
+              (cur.ingredient_id IS NOT NULL AND prev.ingredient_id = cur.ingredient_id)
+              OR lower(prev.raw_item_name) = lower(cur.raw_item_name)
+            )
+            AND COALESCE(prev.price_avg, prev.price_min) > 0
+          WHERE lp.prev_date IS NOT NULL
+          GROUP BY lp.market_id
+        )
+        SELECT
+          lp.market_id::text AS market_id,
+          lp.latest_item_count,
+          lp.prev_date::text AS prev_date,
+          lp.cadence,
+          d.compared_count,
+          d.avg_pct_change,
+          d.up_count,
+          d.down_count
+        FROM latest_prev lp
+        LEFT JOIN deltas d ON d.market_id = lp.market_id
+      `);
+
+      const statRows = (
+        Array.isArray(statsResult)
+          ? statsResult
+          : ((statsResult as { rows?: unknown[] }).rows ?? [])
+      ) as Array<Record<string, unknown>>;
+
+      for (const s of statRows) {
+        statsByMarket.set(String(s.market_id), {
+          latestItemCount: Number(s.latest_item_count || 0),
+          prevPriceDate: s.prev_date ? String(s.prev_date) : null,
+          cadence: s.cadence ? String(s.cadence) : null,
+          avgPctChange:
+            s.avg_pct_change !== null && s.avg_pct_change !== undefined
+              ? Number(s.avg_pct_change)
+              : null,
+          upCount: Number(s.up_count || 0),
+          downCount: Number(s.down_count || 0),
+          comparedCount: Number(s.compared_count || 0),
+        });
+      }
+    }
+
+    const enrichedRows = rows.map((r) => {
+      const st = statsByMarket.get(r.id);
+      return {
+        ...r,
+        latestItemCount: st?.latestItemCount ?? 0,
+        prevPriceDate: st?.prevPriceDate ?? null,
+        cadence: st?.cadence ?? null,
+        avgPctChange: st?.avgPctChange ?? null,
+        upCount: st?.upCount ?? 0,
+        downCount: st?.downCount ?? 0,
+        comparedCount: st?.comparedCount ?? 0,
+      };
+    });
+
     return {
       page,
       limit,
       total,
       totalPages: Math.ceil(total / limit),
-      results: rows,
+      results: enrichedRows,
     };
   }
 
