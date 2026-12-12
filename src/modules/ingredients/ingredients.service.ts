@@ -2363,6 +2363,7 @@ Use valid JSON only.`;
       id: string;
       name: string;
       slug: string;
+      imageUrl: string | null;
       category: "Plant" | "Animal" | "Dairy";
       proteinPer100g: number;
       caloriesPer100g: number | null;
@@ -2469,6 +2470,7 @@ Use valid JSON only.`;
         i.id::text AS id,
         i.name AS name,
         trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+        i.image->>'url' AS image_url,
         i.dietary_flags,
         round(u.protein_g::numeric, 1) AS protein_g,
         round(u.calories_kcal::numeric, 0) AS calories_kcal,
@@ -2630,6 +2632,7 @@ Use valid JSON only.`;
           id: String(row.id),
           name,
           slug: String(row.slug),
+          imageUrl: row.image_url ? String(row.image_url) : null,
           category: classifyCategory(name, row.dietary_flags),
           proteinPer100g,
           caloriesPer100g,
@@ -2808,6 +2811,7 @@ Use valid JSON only.`;
         i.id::text AS id,
         i.name,
         trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+        i.image->>'url' AS image_url,
         d.dcs_price,
         d.dcs_unit,
         s.sm_median,
@@ -2848,6 +2852,7 @@ Use valid JSON only.`;
         id: String(r.id),
         name: String(r.name),
         slug: String(r.slug),
+        imageUrl: r.image_url ? String(r.image_url) : null,
         unit: String(r.unit || "kg"),
         openMarketPrice: r.dcs_price != null ? Number(r.dcs_price) : null,
         supermarketMedian: r.sm_median != null ? Number(r.sm_median) : null,
@@ -2883,6 +2888,7 @@ Use valid JSON only.`;
           m.matched_ingredients[1] AS ingredient_id,
           i.name AS ingredient_name,
           trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
+          i.image->>'url' AS image_url,
           ps.name AS store_name,
           p.name AS product_name,
           CASE
@@ -2913,6 +2919,7 @@ Use valid JSON only.`;
           ingredient_id,
           ingredient_name,
           slug,
+          max(image_url) AS image_url,
           store_name,
           round(min(norm_price)::numeric, 0) AS store_min,
           (array_agg(product_name ORDER BY norm_price ASC))[1] AS best_product,
@@ -2936,6 +2943,7 @@ Use valid JSON only.`;
         ps.ingredient_id::text AS id,
         ps.ingredient_name AS name,
         ps.slug,
+        ps.image_url,
         ps.store_min AS store_price,
         ps.best_product AS store_product_name,
         ps.unit,
@@ -2965,6 +2973,7 @@ Use valid JSON only.`;
       id: String(r.id),
       name: String(r.name),
       slug: String(r.slug),
+      imageUrl: r.image_url ? String(r.image_url) : null,
       unit: String(r.unit || "kg"),
       storePrice: Number(r.store_price),
       storeProductName: String(r.store_product_name || ""),
