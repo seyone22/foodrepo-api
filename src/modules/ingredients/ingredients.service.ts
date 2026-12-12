@@ -1940,7 +1940,8 @@ Use valid JSON only.`;
           ph.product_id,
           ph.price AS raw_price_7d
         FROM foodrepo.price_histories ph
-        WHERE ph.timestamp <= NOW() - INTERVAL '7 days'
+        WHERE ph.product_id IN (SELECT product_id FROM aligned_products)
+          AND ph.timestamp <= NOW() - INTERVAL '7 days'
           AND ph.timestamp >= NOW() - INTERVAL '21 days'
           AND ph.price > 0
         ORDER BY ph.product_id, ph.timestamp DESC
@@ -1950,7 +1951,8 @@ Use valid JSON only.`;
           ph.product_id,
           ph.price AS raw_price_30d
         FROM foodrepo.price_histories ph
-        WHERE ph.timestamp <= NOW() - INTERVAL '30 days'
+        WHERE ph.product_id IN (SELECT product_id FROM aligned_products)
+          AND ph.timestamp <= NOW() - INTERVAL '30 days'
           AND ph.timestamp >= NOW() - INTERVAL '60 days'
           AND ph.price > 0
         ORDER BY ph.product_id, ph.timestamp DESC
