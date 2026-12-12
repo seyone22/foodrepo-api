@@ -1857,7 +1857,7 @@ Use valid JSON only.`;
     ];
 
     const result = await db.execute(sql`
-      WITH staple_ingredients AS (
+      WITH staple_ingredients AS MATERIALIZED (
         SELECT
           i.id,
           i.name,
@@ -1865,7 +1865,7 @@ Use valid JSON only.`;
           i.image->>'url' AS image_url,
           COALESCE(
             CASE
-              WHEN EXISTS (SELECT 1 FROM foodrepo.mappings md WHERE i.id = ANY(md.matched_ingredients))
+              WHEN EXISTS (SELECT 1 FROM foodrepo.mappings md WHERE md.matched_ingredients @> ARRAY[i.id])
                 THEN i.id
               ELSE NULL
             END,
@@ -1910,7 +1910,7 @@ Use valid JSON only.`;
             ELSE NULL
           END AS norm_unit
         FROM staple_ingredients si
-        JOIN foodrepo.mappings m ON si.effective_ingredient_id = ANY(m.matched_ingredients)
+        JOIN foodrepo.mappings m ON m.matched_ingredients @> ARRAY[si.effective_ingredient_id]
         JOIN foodrepo.products p ON p.id = m.product_id
         JOIN foodrepo.price_sources ps ON ps.id = p.source_id
         WHERE p.price IS NOT NULL AND p.price > 0
@@ -1930,7 +1930,7 @@ Use valid JSON only.`;
         ) u
         ORDER BY ingredient_id, cnt DESC
       ),
-      aligned_products AS (
+      aligned_products AS MATERIALIZED (
         SELECT vp.*
         FROM valid_products vp
         JOIN dominant_unit du ON du.ingredient_id = vp.ingredient_id AND du.norm_unit = vp.norm_unit
