@@ -1,5 +1,7 @@
 # FoodRepo API (`foodrepo-api`)
 
+**Live web app:** [https://food.seyone.dev](https://food.seyone.dev) · **Created by:** [Seyone Gunasingham](https://seyone.dev)
+
 [![NestJS](https://img.shields.io/badge/NestJS-11.0-E0234E?style=flat&logo=nestjs&logoColor=white)](https://nestjs.com/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
