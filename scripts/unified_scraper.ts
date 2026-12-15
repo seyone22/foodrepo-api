@@ -17,6 +17,7 @@ import { KeellsFetcher } from "@/services/keelsFetcher";
 import { SparFetcher } from "@/services/sparFetcher";
 import { GlomarkFetcher } from "@/services/glomarkFetcher";
 import { ArpicoFetcher } from "@/services/arpicoFetcher";
+import { LuxeColomboFetcher } from "@/services/luxeColomboFetcher";
 
 // Define supported stores
 const STORES = [
@@ -25,6 +26,7 @@ const STORES = [
   { name: "SPAR", fetcher: SparFetcher, mode: "all" },
   { name: "Glomark", fetcher: GlomarkFetcher, mode: "all" },
   { name: "Arpico", fetcher: ArpicoFetcher, mode: "all" },
+  { name: "Luxe Colombo", fetcher: LuxeColomboFetcher, mode: "all" },
 ];
 
 const BATCH_SIZE = 500;
