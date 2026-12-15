@@ -55,7 +55,7 @@ export class LuxeColomboFetcher extends SupermarketFetcher {
   }
 
   private async fetchPage(page: number): Promise<any[]> {
-    const url = `${this.BASE_URL}/products.json?limit=250&page=${page}`;
+    const url = `${this.BASE_URL}/collections/all/products.json?limit=250&page=${page}`;
     for (let attempt = 1; attempt <= 4; attempt++) {
       try {
         const res = await fetch(url, {
@@ -76,7 +76,9 @@ export class LuxeColomboFetcher extends SupermarketFetcher {
           throw new Error(`HTTP ${res.status} on page ${page}`);
         }
         const json: any = await res.json();
-        return Array.isArray(json?.products) ? json.products : [];
+        const batch = Array.isArray(json?.products) ? json.products : [];
+        console.log(`  ↳ Page ${page}: ${batch.length} products`);
+        return batch;
       } catch (err: any) {
         if (attempt === 4) {
           console.warn(
@@ -162,7 +164,7 @@ export class LuxeColomboFetcher extends SupermarketFetcher {
       }
 
       if (batch.length < 250) break;
-      await new Promise((r) => setTimeout(r, 3000));
+      await new Promise((r) => setTimeout(r, 4000));
     }
 
     console.log(`✅ Luxe Colombo: fetched ${allItems.length} product variants.`);
