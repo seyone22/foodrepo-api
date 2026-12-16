@@ -52,7 +52,10 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
     );
   }
 
-  const name = sanitizeProductName(nameStr).toLowerCase();
+  const name = sanitizeProductName(nameStr)
+    .toLowerCase()
+    // Normalize European decimal commas before weight/volume units (e.g. "1,7kg" -> "1.7kg", "1,5l" -> "1.5l")
+    .replace(/(\d),(\d+)\s*(g|kg|ml|l|ltrs?)\b/gi, "$1.$2$3");
 
   // Dedicated normalization for whole poultry eggs (loose & multi-packs)
   const isNonWholeEggProduct =
