@@ -295,25 +295,65 @@ export class ProductsService {
     return chronological.map((record) => record.averageDailySales ?? 0);
   }
 
+  private readonly priceHistoryCache = new Map<
+    string,
+    { expiresAt: number; data: Array<{ date: string; price: number; fullDate: Date }> }
+  >();
+  private readonly dateFormatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+  });
+
   async getProductPriceHistory(productId: string) {
     const pgProductId = toPgId(productId);
-    const history = await db
-      .select({
-        price: priceHistories.price,
-        timestamp: priceHistories.timestamp,
-      })
-      .from(priceHistories)
-      .where(eq(priceHistories.productId, pgProductId))
-      .orderBy(asc(priceHistories.timestamp));
+    const now = Date.now();
+    const cached = this.priceHistoryCache.get(pgProductId);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
 
-    return history.map((h) => ({
-      date: new Date(h.timestamp).toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-      }),
-      price: h.price,
-      fullDate: h.timestamp,
-    }));
+    // One latest positive price point per calendar day (ordered chronologically),
+    // eliminating zero-price glitches and intraday duplicate scrapes.
+    const result = await db.execute(sql`
+      SELECT day_price AS price, ts AS timestamp
+      FROM (
+        SELECT DISTINCT ON (date_trunc('day', timestamp))
+          price AS day_price,
+          timestamp AS ts
+        FROM foodrepo.price_histories
+        WHERE product_id = ${pgProductId}::uuid
+          AND price > 0
+        ORDER BY date_trunc('day', timestamp) DESC, timestamp DESC
+        LIMIT 180
+      ) daily
+      ORDER BY ts ASC
+    `);
+
+    const rows = (
+      Array.isArray(result)
+        ? result
+        : ((result as { rows?: unknown[] }).rows ?? [])
+    ) as Array<{ price: number; timestamp: string | Date }>;
+
+    const formatted = rows.map((h) => {
+      const ts = h.timestamp instanceof Date ? h.timestamp : new Date(h.timestamp);
+      return {
+        date: this.dateFormatter.format(ts),
+        price: Number(h.price),
+        fullDate: ts,
+      };
+    });
+
+    if (this.priceHistoryCache.size >= 5000) {
+      const oldestKey = this.priceHistoryCache.keys().next().value;
+      if (oldestKey) this.priceHistoryCache.delete(oldestKey);
+    }
+    this.priceHistoryCache.set(pgProductId, {
+      expiresAt: now + 10 * 60_000,
+      data: formatted,
+    });
+
+    return formatted;
   }
 
 }

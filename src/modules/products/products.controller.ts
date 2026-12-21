@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   NotFoundException,
@@ -78,6 +79,7 @@ export class ProductsController {
 
   @Get(":id/stock-history")
   @HttpCode(HttpStatus.OK)
+  @Header("Cache-Control", "public, max-age=600, s-maxage=1800, stale-while-revalidate=3600")
   @ApiOperation({ summary: "Fetch last 30 days stock sales history" })
   @ApiParam({ name: "id", description: "Product UUID" })
   async getProductStockHistory(@Param("id") id: string) {
@@ -86,6 +88,7 @@ export class ProductsController {
 
   @Get(":id/history")
   @HttpCode(HttpStatus.OK)
+  @Header("Cache-Control", "public, max-age=600, s-maxage=1800, stale-while-revalidate=3600")
   @ApiOperation({ summary: "Fetch product price history for charts" })
   @ApiParam({ name: "id", description: "Product UUID" })
   async getProductPriceHistory(@Param("id") id: string) {

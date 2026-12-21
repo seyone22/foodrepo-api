@@ -1,7 +1,8 @@
 import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
 import { APP_GUARD } from "@nestjs/core";
-import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { ThrottlerModule } from "@nestjs/throttler";
+import { AppThrottlerGuard } from "./common/guards/app-throttler.guard";
 import { UsageTrackingMiddleware } from "./common/middleware/usage-tracking.middleware";
 import { DatabaseModule } from "./database/database.module";
 import { IngredientsModule } from "./modules/ingredients/ingredients.module";
@@ -36,7 +37,7 @@ import { McpModule } from "./modules/mcp/mcp.module";
   providers: [
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: AppThrottlerGuard,
     },
   ],
 })
