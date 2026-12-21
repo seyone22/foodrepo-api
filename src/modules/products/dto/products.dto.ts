@@ -2,15 +2,23 @@ import { z } from "zod";
 import { createZodDto } from "nestjs-zod";
 
 export const searchProductsQuerySchema = z.object({
-  query: z.string().optional().default(""),
+  query: z.string().max(120).optional().default(""),
   page: z
     .string()
     .optional()
-    .transform((val) => (val ? parseInt(val, 10) : 1)),
+    .transform((val) => {
+      const n = val ? parseInt(val, 10) : 1;
+      if (!Number.isFinite(n) || n < 1) return 1;
+      return Math.min(n, 50);
+    }),
   limit: z
     .string()
     .optional()
-    .transform((val) => (val ? parseInt(val, 10) : 25)),
+    .transform((val) => {
+      const n = val ? parseInt(val, 10) : 25;
+      if (!Number.isFinite(n) || n < 1) return 25;
+      return Math.min(n, 50);
+    }),
 });
 
 export class SearchProductsQueryDto extends createZodDto(
@@ -18,7 +26,7 @@ export class SearchProductsQueryDto extends createZodDto(
 ) {}
 
 export const fetchProductsByIdsSchema = z.object({
-  ids: z.array(z.string()).min(1),
+  ids: z.array(z.string()).min(1).max(50),
 });
 
 export class FetchProductsByIdsDto extends createZodDto(

@@ -20,6 +20,7 @@ import { ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from "@nestjs/
 import { Throttle } from "@nestjs/throttler";
 import { ZodValidationPipe } from "nestjs-zod";
 import { AdminApiKeyGuard } from "../../common/guards/admin-api-key.guard";
+import { InternalOrAdminGuard } from "../../common/guards/internal-or-admin.guard";
 import { RecipeAiService } from "../recipes/recipe-ai.service";
 import {
   IngredientMarketPricesQueryDto,
@@ -100,6 +101,7 @@ export class IngredientsController {
   }
 
   @Get("sitemap")
+  @UseGuards(InternalOrAdminGuard)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: "Lightweight ingredient index for sitemap and SEO discovery",

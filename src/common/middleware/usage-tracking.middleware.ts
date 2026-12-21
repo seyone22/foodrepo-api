@@ -3,6 +3,8 @@ import * as crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 import { db } from "../../database/database.module";
 import { apiUsageLogs } from "../../database/schema";
+import { buildProvenanceToken } from "../utils/watermark.util";
+import { isTrustedInternalRequest } from "../guards/internal-auth.util";
 
 export interface McpUsageMeta {
   clientId?: string | null;
@@ -133,14 +135,14 @@ function classifyChannel(
   ) {
     return "admin";
   }
-  if (
-    originHost === "food.seyone.dev" ||
-    originHost === "www.food.seyone.dev" ||
-    originHost === "localhost:3000" ||
-    Boolean(req.headers["x-foodrepo-frontend"])
-  ) {
-    return "web_app";
-  }
+    if (
+      isTrustedInternalRequest(req) ||
+      originHost === "food.seyone.dev" ||
+      originHost === "www.food.seyone.dev" ||
+      originHost === "localhost:3000"
+    ) {
+      return "web_app";
+    }
   if (BOT_UA_RE.test(userAgent)) {
     return "bot";
   }
@@ -164,6 +166,19 @@ export class UsageTrackingMiddleware implements NestMiddleware {
     }
 
     const startedAt = Date.now();
+    const xff =
+      typeof req.headers["x-forwarded-for"] === "string"
+        ? req.headers["x-forwarded-for"].split(",")[0]?.trim()
+        : undefined;
+    const callerKey =
+      (typeof req.headers["x-api-key"] === "string" && req.headers["x-api-key"].slice(0, 16)) ||
+      xff ||
+      req.ip ||
+      "anon";
+    res.setHeader(
+      "X-FoodRepo-Provenance",
+      buildProvenanceToken({ callerId: callerKey, route: rawPath }),
+    );
 
     res.on("finish", () => {
       const durationMs = Math.max(0, Date.now() - startedAt);
