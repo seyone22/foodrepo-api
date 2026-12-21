@@ -359,6 +359,35 @@ export const queryEmbeddings = foodrepo.table("query_embeddings", {
 });
 
 // ----------------------------------------------------------------------
+// API & MCP USAGE TRACKING
+// ----------------------------------------------------------------------
+
+export const apiUsageLogs = foodrepo.table(
+  "api_usage_logs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    channel: text("channel").notNull(), // 'mcp' | 'external_api' | 'web_app' | 'admin' | 'bot'
+    method: text("method").notNull(),
+    route: text("route").notNull(),
+    statusCode: integer("status_code").notNull(),
+    durationMs: integer("duration_ms").notNull(),
+    mcpMethod: text("mcp_method"),
+    mcpTool: text("mcp_tool"),
+    clientId: text("client_id"),
+    ipHash: text("ip_hash"),
+    userAgent: text("user_agent"),
+    origin: text("origin"),
+    queryHint: text("query_hint"),
+  },
+  (table) => [
+    index("idx_api_usage_created_at").on(table.createdAt),
+    index("idx_api_usage_channel_created").on(table.channel, table.createdAt),
+    index("idx_api_usage_mcp_tool").on(table.mcpTool),
+  ],
+);
+
+// ----------------------------------------------------------------------
 // MARKET & SUNDAY POLA PRICING TABLES
 // ----------------------------------------------------------------------
 

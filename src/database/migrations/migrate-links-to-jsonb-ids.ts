@@ -1,26 +1,55 @@
-const postgres = require("postgres");
-import * as dotenv from "dotenv";
-import * as path from "path";
+const postgres = require('postgres');
+import * as dotenv from 'dotenv';
+import * as path from 'path';
 
-dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
-  console.error("DATABASE_URL is not set in environment.");
+  console.error('DATABASE_URL is not set in environment.');
   process.exit(1);
 }
 
-const sql = postgres(connectionString, { ssl: "require", max: 1 });
+const sql = postgres(connectionString, { ssl: 'require', max: 1 });
 
 interface IngredientLink {
   id: string | null;
   name: string;
 }
 
+function lookupMatch(
+  low: string,
+  nameToRecord: Map<string, { id: string; name: string }>,
+  aliasToRecord: Map<string, { id: string; name: string }>,
+): { id: string; name: string } | undefined {
+  if (nameToRecord.has(low)) return nameToRecord.get(low);
+  if (low.endsWith('ies') && low.length > 4) {
+    const s = low.slice(0, -3) + 'y';
+    if (nameToRecord.has(s)) return nameToRecord.get(s);
+  }
+  if (low.endsWith('es') && low.length > 3) {
+    const s = low.slice(0, -2);
+    if (nameToRecord.has(s)) return nameToRecord.get(s);
+  }
+  if (low.endsWith('s') && low.length > 2) {
+    const s = low.slice(0, -1);
+    if (nameToRecord.has(s)) return nameToRecord.get(s);
+  }
+  if (aliasToRecord.has(low)) return aliasToRecord.get(low);
+  return undefined;
+}
+
 function resolveLinkArray(
+  selfId: string,
   arr: any,
   nameToRecord: Map<string, { id: string; name: string }>,
-): { updated: IngredientLink[]; changed: boolean; resolved: number; unresolved: number } {
+  aliasToRecord: Map<string, { id: string; name: string }>,
+): {
+  updated: IngredientLink[];
+  changed: boolean;
+  resolved: number;
+  unresolved: number;
+} {
   if (!Array.isArray(arr) || arr.length === 0) {
     return { updated: [], changed: false, resolved: 0, unresolved: 0 };
   }
@@ -32,20 +61,30 @@ function resolveLinkArray(
   const updated: IngredientLink[] = [];
 
   for (const item of arr) {
-    const rawName = typeof item === "string" ? item : item?.name;
-    const trimmed = String(rawName || "").trim();
+    const rawName = typeof item === 'string' ? item : item?.name;
+    const trimmed = String(rawName || '').trim();
     if (!trimmed) continue;
 
-    let id: string | null = typeof item === "object" && item?.id ? item.id : null;
+    let id: string | null =
+      typeof item === 'object' && item?.id ? item.id : null;
     let name = trimmed;
 
     if (!id) {
-      const match = nameToRecord.get(trimmed.toLowerCase());
-      if (match) {
+      const match = lookupMatch(
+        trimmed.toLowerCase(),
+        nameToRecord,
+        aliasToRecord,
+      );
+      if (match && match.id !== selfId) {
         id = match.id;
         name = match.name;
         changed = true;
       }
+    }
+
+    if (id === selfId) {
+      changed = true;
+      continue;
     }
 
     if (id) resolved++;
@@ -64,7 +103,9 @@ function resolveLinkArray(
 }
 
 async function migrate() {
-  console.log("Starting migration: link columns text[] -> jsonb + ID backfill...");
+  console.log(
+    'Starting migration: link columns text[] -> jsonb + ID backfill...',
+  );
 
   try {
     // 1. Check column types and alter any text[] columns to jsonb atomically
@@ -77,11 +118,13 @@ async function migrate() {
     `;
 
     const colsToConvert = colTypes
-      .filter((c: any) => c.data_type === "ARRAY")
+      .filter((c: any) => c.data_type === 'ARRAY')
       .map((c: any) => c.column_name);
 
     if (colsToConvert.length > 0) {
-      console.log(`Converting text[] columns to jsonb: ${colsToConvert.join(", ")}`);
+      console.log(
+        `Converting text[] columns to jsonb: ${colsToConvert.join(', ')}`,
+      );
       await sql.begin(async (tx: any) => {
         await tx`
           CREATE OR REPLACE FUNCTION foodrepo.temp_convert_links_to_jsonb(arr text[])
@@ -103,7 +146,7 @@ async function migrate() {
         `;
 
         for (const col of colsToConvert) {
-          if (col === "part_of") {
+          if (col === 'part_of') {
             await tx`DROP INDEX IF EXISTS foodrepo.idx_ingredients_part_of_gin;`;
             await tx`
               ALTER TABLE foodrepo.ingredients
@@ -112,21 +155,21 @@ async function migrate() {
             `;
             await tx`ALTER TABLE foodrepo.ingredients ALTER COLUMN part_of SET DEFAULT '[]'::jsonb;`;
             await tx`CREATE INDEX idx_ingredients_part_of_gin ON foodrepo.ingredients USING gin (part_of);`;
-          } else if (col === "varieties") {
+          } else if (col === 'varieties') {
             await tx`
               ALTER TABLE foodrepo.ingredients
               ALTER COLUMN varieties TYPE jsonb
               USING foodrepo.temp_convert_links_to_jsonb(varieties);
             `;
             await tx`ALTER TABLE foodrepo.ingredients ALTER COLUMN varieties SET DEFAULT '[]'::jsonb;`;
-          } else if (col === "substitutes") {
+          } else if (col === 'substitutes') {
             await tx`
               ALTER TABLE foodrepo.ingredients
               ALTER COLUMN substitutes TYPE jsonb
               USING foodrepo.temp_convert_links_to_jsonb(substitutes);
             `;
             await tx`ALTER TABLE foodrepo.ingredients ALTER COLUMN substitutes SET DEFAULT '[]'::jsonb;`;
-          } else if (col === "pairs_with") {
+          } else if (col === 'pairs_with') {
             await tx`
               ALTER TABLE foodrepo.ingredients
               ALTER COLUMN pairs_with TYPE jsonb
@@ -138,25 +181,36 @@ async function migrate() {
 
         await tx`DROP FUNCTION foodrepo.temp_convert_links_to_jsonb(text[]);`;
       });
-      console.log("Column alterations completed.");
+      console.log('Column alterations completed.');
     } else {
-      console.log("All 4 link columns are already jsonb. Proceeding to ID backfill...");
+      console.log(
+        'All 4 link columns are already jsonb. Proceeding to ID backfill...',
+      );
     }
 
     // 2. Load all ingredients for ID resolution
     const allRows = await sql`
-      SELECT id, name, part_of, varieties, substitutes, pairs_with, derivatives
+      SELECT id, name, aliases, part_of, varieties, substitutes, pairs_with, derivatives
       FROM foodrepo.ingredients
     `;
     console.log(`Loaded ${allRows.length} ingredients from database.`);
 
     const nameToRecord = new Map<string, { id: string; name: string }>();
+    const aliasToRecord = new Map<string, { id: string; name: string }>();
     for (const r of allRows) {
       if (r.name) {
         nameToRecord.set(String(r.name).trim().toLowerCase(), {
           id: r.id,
           name: r.name,
         });
+      }
+      for (const a of r.aliases || []) {
+        const aLow = String(a || '')
+          .trim()
+          .toLowerCase();
+        if (aLow && !aliasToRecord.has(aLow)) {
+          aliasToRecord.set(aLow, { id: r.id, name: r.name });
+        }
       }
     }
 
@@ -180,10 +234,30 @@ async function migrate() {
     }> = [];
 
     for (const row of allRows) {
-      const p = resolveLinkArray(row.part_of, nameToRecord);
-      const v = resolveLinkArray(row.varieties, nameToRecord);
-      const s = resolveLinkArray(row.substitutes, nameToRecord);
-      const pw = resolveLinkArray(row.pairs_with, nameToRecord);
+      const p = resolveLinkArray(
+        row.id,
+        row.part_of,
+        nameToRecord,
+        aliasToRecord,
+      );
+      const v = resolveLinkArray(
+        row.id,
+        row.varieties,
+        nameToRecord,
+        aliasToRecord,
+      );
+      const s = resolveLinkArray(
+        row.id,
+        row.substitutes,
+        nameToRecord,
+        aliasToRecord,
+      );
+      const pw = resolveLinkArray(
+        row.id,
+        row.pairs_with,
+        nameToRecord,
+        aliasToRecord,
+      );
 
       stats.partOf.resolved += p.resolved;
       stats.partOf.unresolved += p.unresolved;
@@ -202,9 +276,13 @@ async function migrate() {
               stats.derivatives.resolved++;
               return d;
             }
-            const dName = String(d.name || "").trim().toLowerCase();
-            const match = dName ? nameToRecord.get(dName) : undefined;
-            if (match) {
+            const dName = String(d.name || '')
+              .trim()
+              .toLowerCase();
+            const match = dName
+              ? lookupMatch(dName, nameToRecord, aliasToRecord)
+              : undefined;
+            if (match && match.id !== row.id) {
               stats.derivatives.resolved++;
               derivChanged = true;
               return { ...d, targetId: match.id };
@@ -251,10 +329,10 @@ async function migrate() {
       }
     }
 
-    console.log("Migration & ID backfill completed successfully:");
+    console.log('Migration & ID backfill completed successfully:');
     console.log(JSON.stringify(stats, null, 2));
   } catch (err: any) {
-    console.error("Migration failed:", err);
+    console.error('Migration failed:', err);
     process.exit(1);
   } finally {
     await sql.end();

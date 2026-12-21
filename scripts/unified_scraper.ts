@@ -18,6 +18,9 @@ import { SparFetcher } from "@/services/sparFetcher";
 import { GlomarkFetcher } from "@/services/glomarkFetcher";
 import { ArpicoFetcher } from "@/services/arpicoFetcher";
 import { LuxeColomboFetcher } from "@/services/luxeColomboFetcher";
+import { FreshHarvestFetcher } from "@/services/freshHarvestFetcher";
+import { LassanaFetcher } from "@/services/lassanaFetcher";
+import { OnlineKadeFetcher } from "@/services/onlineKadeFetcher";
 
 // Define supported stores
 const STORES = [
@@ -27,6 +30,9 @@ const STORES = [
   { name: "Glomark", fetcher: GlomarkFetcher, mode: "all" },
   { name: "Arpico", fetcher: ArpicoFetcher, mode: "all" },
   { name: "Luxe Colombo", fetcher: LuxeColomboFetcher, mode: "all" },
+  { name: "Fresh Harvest", fetcher: FreshHarvestFetcher, mode: "all" },
+  { name: "Lassana", fetcher: LassanaFetcher, mode: "all" },
+  { name: "OnlineKade", fetcher: OnlineKadeFetcher, mode: "all" },
 ];
 
 const BATCH_SIZE = 500;

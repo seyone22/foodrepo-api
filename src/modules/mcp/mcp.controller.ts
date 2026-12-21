@@ -74,6 +74,27 @@ export class McpController {
 
     const { method, params, id = null } = body || {};
 
+    // Attach MCP metadata for UsageTrackingMiddleware
+    const toolName =
+      method === "tools/call" && typeof params?.name === "string"
+        ? params.name
+        : method === "resources/read" && typeof params?.uri === "string"
+          ? params.uri
+          : null;
+    const rawArgs = method === "tools/call" ? params?.arguments || {} : {};
+    const hintParts: string[] = [];
+    for (const k of ["query", "text", "name", "id", "ingredient_id", "market_slug"]) {
+      if (typeof rawArgs[k] === "string" && rawArgs[k].trim()) {
+        hintParts.push(`${k}=${rawArgs[k].trim()}`);
+      }
+    }
+    (req as any).__mcpMeta = {
+      clientId: auth.clientId || null,
+      mcpMethod: typeof method === "string" ? method : null,
+      mcpTool: toolName,
+      queryHint: hintParts.length > 0 ? hintParts.join("&") : null,
+    };
+
     switch (method) {
       case "initialize":
         return res.json({

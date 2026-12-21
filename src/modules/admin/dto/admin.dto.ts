@@ -16,3 +16,16 @@ export const getAuditLogsQuerySchema = z.object({
 });
 
 export class GetAuditLogsQueryDto extends createZodDto(getAuditLogsQuerySchema) {}
+
+export const getUsageQuerySchema = z.object({
+  days: z
+    .string()
+    .optional()
+    .transform((val) => {
+      const parsed = val ? parseInt(val, 10) : 30;
+      if (isNaN(parsed) || parsed < 1) return 30;
+      return Math.min(parsed, 365);
+    }),
+});
+
+export class GetUsageQueryDto extends createZodDto(getUsageQuerySchema) {}

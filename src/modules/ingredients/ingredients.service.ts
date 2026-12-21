@@ -2802,7 +2802,7 @@ Use valid JSON only.`;
         JOIN foodrepo.price_sources ps ON ps.id = p.source_id
         JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
         WHERE ps.channel = 'supermarket'
-          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark')
+          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark', 'Lassana', 'OnlineKade', 'Luxe Colombo', 'Fresh Harvest')
           AND array_length(m.matched_ingredients, 1) = 1
           AND p.price > 0
           AND p.unit IS NOT NULL
@@ -2894,8 +2894,8 @@ Use valid JSON only.`;
   }
 
   /**
-   * Live ingredient prices at a specific Sri Lankan supermarket chain
-   * compared against all 5 chains (Keells, Cargills, Arpico, SPAR, Glomark).
+   * Live ingredient prices at a specific Sri Lankan retail store / supermarket chain
+   * compared across all tracked chains.
    */
   async getIngredientsByStore(storeSlug: string) {
     const STORE_MAP: Record<string, string> = {
@@ -2904,6 +2904,10 @@ Use valid JSON only.`;
       arpico: "Arpico",
       spar: "SPAR",
       glomark: "Glomark",
+      lassana: "Lassana",
+      onlinekade: "OnlineKade",
+      "luxe-colombo": "Luxe Colombo",
+      "fresh-harvest": "Fresh Harvest",
     };
 
     const storeName = STORE_MAP[storeSlug.trim().toLowerCase()];
@@ -2938,7 +2942,7 @@ Use valid JSON only.`;
         JOIN foodrepo.price_sources ps ON ps.id = p.source_id
         JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
         WHERE ps.channel = 'supermarket'
-          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark')
+          AND ps.name IN ('Keells', 'Cargills', 'Arpico', 'SPAR', 'Glomark', 'Lassana', 'OnlineKade', 'Luxe Colombo', 'Fresh Harvest')
           AND array_length(m.matched_ingredients, 1) = 1
           AND p.price > 0
           AND p.unit IS NOT NULL

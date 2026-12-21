@@ -1,7 +1,8 @@
-import { Module } from "@nestjs/common";
+import { MiddlewareConsumer, Module, NestModule } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
 import { APP_GUARD } from "@nestjs/core";
 import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { UsageTrackingMiddleware } from "./common/middleware/usage-tracking.middleware";
 import { DatabaseModule } from "./database/database.module";
 import { IngredientsModule } from "./modules/ingredients/ingredients.module";
 import { ProductsModule } from "./modules/products/products.module";
@@ -39,4 +40,8 @@ import { McpModule } from "./modules/mcp/mcp.module";
     },
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(UsageTrackingMiddleware).forRoutes("*");
+  }
+}

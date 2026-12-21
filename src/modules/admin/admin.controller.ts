@@ -10,7 +10,12 @@ import {
 import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import { ZodValidationPipe } from "nestjs-zod";
 import { AdminApiKeyGuard } from "../../common/guards/admin-api-key.guard";
-import { GetAuditLogsQueryDto, getAuditLogsQuerySchema } from "./dto/admin.dto";
+import {
+  GetAuditLogsQueryDto,
+  getAuditLogsQuerySchema,
+  GetUsageQueryDto,
+  getUsageQuerySchema,
+} from "./dto/admin.dto";
 import { AdminService } from "./admin.service";
 
 @ApiTags("Admin")
@@ -54,6 +59,19 @@ export class AdminController {
   @ApiOperation({ summary: "Get high-level food repository statistics" })
   async getStats() {
     return this.adminService.getDatabaseStats();
+  }
+
+  @Get("usage")
+  @UseGuards(AdminApiKeyGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Get REST API & MCP usage analytics (external vs web app vs bots)",
+  })
+  async getUsage(
+    @Query(new ZodValidationPipe(getUsageQuerySchema))
+    queryDto: GetUsageQueryDto,
+  ) {
+    return this.adminService.getUsageAnalytics(queryDto.days);
   }
 
   @Post("scraper/run")

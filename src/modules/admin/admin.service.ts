@@ -7,6 +7,7 @@ import {
   priceSources,
   auditLogs,
   usdaFoods,
+  apiUsageLogs,
 } from "@/database/schema";
 import { sql, desc, and, eq, type SQL } from "drizzle-orm";
 
@@ -458,6 +459,198 @@ export class AdminService {
         .where(eq(auditLogs.id, log.id));
       throw err;
     }
+  }
+
+  async getUsageAnalytics(days = 30) {
+    const safeDays = Math.min(Math.max(1, Math.floor(days || 30)), 365);
+    const since = new Date(Date.now() - safeDays * 24 * 60 * 60 * 1000);
+    const sinceIso = since.toISOString();
+
+    const [
+      totalsRows,
+      byChannelRows,
+      dailyTrendRows,
+      topExternalEndpointsRows,
+      topMcpToolsRows,
+      topUserAgentsRows,
+      recentExternalRows,
+    ] = await Promise.all([
+      db.execute(sql`
+        SELECT
+          count(*)::int AS total_requests,
+          count(DISTINCT ip_hash)::int AS unique_callers,
+          count(*) FILTER (WHERE channel IN ('external_api', 'mcp'))::int AS external_requests,
+          count(DISTINCT ip_hash) FILTER (WHERE channel IN ('external_api', 'mcp'))::int AS external_unique_callers,
+          count(*) FILTER (WHERE status_code >= 400)::int AS error_requests,
+          coalesce(round(avg(duration_ms))::int, 0) AS avg_duration_ms
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+      `),
+      db.execute(sql`
+        SELECT
+          channel,
+          count(*)::int AS requests,
+          count(DISTINCT ip_hash)::int AS unique_callers,
+          count(*) FILTER (WHERE status_code >= 400)::int AS errors,
+          coalesce(round(avg(duration_ms))::int, 0) AS avg_duration_ms
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+        GROUP BY channel
+        ORDER BY requests DESC
+      `),
+      db.execute(sql`
+        SELECT
+          to_char(date_trunc('day', created_at), 'YYYY-MM-DD') AS date,
+          count(*) FILTER (WHERE channel = 'external_api')::int AS external_api,
+          count(*) FILTER (WHERE channel = 'mcp')::int AS mcp,
+          count(*) FILTER (WHERE channel = 'web_app')::int AS web_app,
+          count(*) FILTER (WHERE channel = 'bot')::int AS bot,
+          count(*) FILTER (WHERE channel = 'admin')::int AS admin,
+          count(DISTINCT ip_hash) FILTER (WHERE channel IN ('external_api', 'mcp'))::int AS unique_external_callers
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+        GROUP BY 1
+        ORDER BY 1 ASC
+      `),
+      db.execute(sql`
+        SELECT
+          method,
+          route,
+          count(*)::int AS requests,
+          count(DISTINCT ip_hash)::int AS unique_callers,
+          count(*) FILTER (WHERE status_code >= 400)::int AS errors,
+          coalesce(round(avg(duration_ms))::int, 0) AS avg_duration_ms
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+          AND channel = 'external_api'
+        GROUP BY method, route
+        ORDER BY requests DESC
+        LIMIT 20
+      `),
+      db.execute(sql`
+        SELECT
+          coalesce(mcp_tool, mcp_method, 'unknown') AS tool,
+          mcp_method,
+          count(*)::int AS calls,
+          count(DISTINCT coalesce(client_id, ip_hash))::int AS unique_callers,
+          count(*) FILTER (WHERE status_code >= 400)::int AS errors,
+          coalesce(round(avg(duration_ms))::int, 0) AS avg_duration_ms
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+          AND channel = 'mcp'
+        GROUP BY 1, mcp_method
+        ORDER BY calls DESC
+        LIMIT 20
+      `),
+      db.execute(sql`
+        SELECT
+          coalesce(user_agent, '(none)') AS user_agent,
+          channel,
+          count(*)::int AS requests,
+          count(DISTINCT ip_hash)::int AS unique_callers
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+          AND channel IN ('external_api', 'mcp')
+        GROUP BY 1, channel
+        ORDER BY requests DESC
+        LIMIT 20
+      `),
+      db.execute(sql`
+        SELECT
+          created_at,
+          channel,
+          method,
+          route,
+          status_code,
+          duration_ms,
+          mcp_method,
+          mcp_tool,
+          client_id,
+          ip_hash,
+          user_agent,
+          origin,
+          query_hint
+        FROM ${apiUsageLogs}
+        WHERE created_at >= ${sinceIso}::timestamp
+          AND channel IN ('external_api', 'mcp')
+        ORDER BY created_at DESC
+        LIMIT 25
+      `),
+    ]);
+
+    const t = (totalsRows[0] as any) || {};
+    const totalRequests = Number(t.total_requests || 0);
+    const errorRequests = Number(t.error_requests || 0);
+
+    return {
+      periodDays: safeDays,
+      since: since.toISOString(),
+      totals: {
+        totalRequests,
+        uniqueCallers: Number(t.unique_callers || 0),
+        externalRequests: Number(t.external_requests || 0),
+        externalUniqueCallers: Number(t.external_unique_callers || 0),
+        errorRequests,
+        errorRate:
+          totalRequests > 0
+            ? Number(((errorRequests / totalRequests) * 100).toFixed(2))
+            : 0,
+        avgDurationMs: Number(t.avg_duration_ms || 0),
+      },
+      byChannel: (byChannelRows as any[]).map((r) => ({
+        channel: r.channel,
+        requests: Number(r.requests),
+        uniqueCallers: Number(r.unique_callers),
+        errors: Number(r.errors),
+        avgDurationMs: Number(r.avg_duration_ms),
+      })),
+      dailyTrend: (dailyTrendRows as any[]).map((r) => ({
+        date: r.date,
+        externalApi: Number(r.external_api),
+        mcp: Number(r.mcp),
+        webApp: Number(r.web_app),
+        bot: Number(r.bot),
+        admin: Number(r.admin),
+        uniqueExternalCallers: Number(r.unique_external_callers),
+      })),
+      topExternalEndpoints: (topExternalEndpointsRows as any[]).map((r) => ({
+        method: r.method,
+        route: r.route,
+        requests: Number(r.requests),
+        uniqueCallers: Number(r.unique_callers),
+        errors: Number(r.errors),
+        avgDurationMs: Number(r.avg_duration_ms),
+      })),
+      topMcpTools: (topMcpToolsRows as any[]).map((r) => ({
+        tool: r.tool,
+        mcpMethod: r.mcp_method,
+        calls: Number(r.calls),
+        uniqueCallers: Number(r.unique_callers),
+        errors: Number(r.errors),
+        avgDurationMs: Number(r.avg_duration_ms),
+      })),
+      topUserAgents: (topUserAgentsRows as any[]).map((r) => ({
+        userAgent: r.user_agent,
+        channel: r.channel,
+        requests: Number(r.requests),
+        uniqueCallers: Number(r.unique_callers),
+      })),
+      recentExternalQueries: (recentExternalRows as any[]).map((r) => ({
+        createdAt: r.created_at,
+        channel: r.channel,
+        method: r.method,
+        route: r.route,
+        statusCode: Number(r.status_code),
+        durationMs: Number(r.duration_ms),
+        mcpMethod: r.mcp_method,
+        mcpTool: r.mcp_tool,
+        clientId: r.client_id,
+        ipHash: r.ip_hash,
+        userAgent: r.user_agent,
+        origin: r.origin,
+        queryHint: r.query_hint,
+      })),
+    };
   }
 }
 
