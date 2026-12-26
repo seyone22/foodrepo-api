@@ -47,6 +47,7 @@ export interface Offer {
   recipeCost?: number;
   basketCost?: number;
   isLooseWeight?: boolean;
+  productId?: string;
 }
 
 export interface SupplyFulfillment {
@@ -67,7 +68,7 @@ export interface HowToSupply {
   image?: string | null;
   requiredQuantity?: QuantitativeValue;
   offers?: Offer[];
-  status?: "priced" | "unpriced" | "excluded";
+  status?: "priced" | "unpriced" | "excluded" | "pantry" | "unavailable";
   note?: string;
   fulfillment?: SupplyFulfillment;
 }

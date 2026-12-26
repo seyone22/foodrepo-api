@@ -22,6 +22,14 @@ import {
   GraphTraversalService,
   type TraversalResolution,
 } from "../graph/graph-traversal.service";
+import {
+  isNonFoodIngredientQuery,
+  isPantryStaple,
+  normalizeIngredientQueries,
+  scoreProductRelevance,
+} from "./recipe-matching.util";
+import { aggregateSkuQuantities } from "./recipe-cart.util";
+import { getExpensiveStrategyScore } from "./recipe-pricing.util";
 
 // ---------------------------------------------------------------------------
 // Unit Conversion Helpers
@@ -380,6 +388,105 @@ function parseServingCount(raw?: number | string): number {
   return 1;
 }
 
+function quantityForSku(
+  supply: HowToSupply,
+  offer: Offer,
+): StandardizedQty {
+  const required = toBaseUnit(
+    supply.requiredQuantity?.value ?? 1,
+    supply.requiredQuantity?.unitText,
+    supply.name,
+  );
+  const reference = offer.priceSpecification?.referenceQuantity;
+  const productName = offer.itemOffered?.name || "";
+  if (!reference) return required;
+
+  const packageQty = toBaseUnit(
+    reference.value,
+    reference.unitText,
+    productName,
+  );
+  if (required.unit === packageQty.unit) return required;
+
+  if (
+    (required.unit === "g" || required.unit === "ml") &&
+    (packageQty.unit === "g" || packageQty.unit === "ml")
+  ) {
+    const density = getCulinaryDensity(supply.name);
+    return {
+      qty:
+        packageQty.unit === "g"
+          ? required.unit === "ml"
+            ? required.qty * density
+            : required.qty
+          : required.unit === "g"
+            ? required.qty / density
+            : required.qty,
+      unit: packageQty.unit,
+    };
+  }
+
+  const pieceWeight = getProducePieceWeightGrams(supply.name);
+  if (pieceWeight && required.unit === "unit" && packageQty.unit === "g") {
+    return { qty: required.qty * pieceWeight, unit: "g" };
+  }
+  if (pieceWeight && required.unit === "g" && packageQty.unit === "unit") {
+    return { qty: required.qty / pieceWeight, unit: "unit" };
+  }
+
+  return required;
+}
+
+function priceAggregatedOffer(
+  offer: Offer,
+  quantity: StandardizedQty,
+): Offer {
+  const reference = offer.priceSpecification?.referenceQuantity;
+  if (!reference) return offer;
+  const productName = offer.itemOffered?.name || "";
+  const packageQty = toBaseUnit(
+    reference.value,
+    reference.unitText,
+    productName,
+  );
+  if (packageQty.qty <= 0) {
+    throw new Error(
+      `Cannot reprice aggregated SKU ${offer.productId || productName} with an invalid package quantity`,
+    );
+  }
+
+  if (packageQty.unit !== quantity.unit) {
+    if (quantity.unit === "unit") {
+      const packsNeeded = Math.max(1, Math.ceil(quantity.qty));
+      return {
+        ...offer,
+        packsNeeded,
+        recipeCost: Math.round(quantity.qty * offer.price * 100) / 100,
+        basketCost: Math.round(packsNeeded * offer.price * 100) / 100,
+      };
+    }
+    throw new Error(
+      `Cannot reprice aggregated SKU ${offer.productId || productName} across incompatible units`,
+    );
+  }
+
+  const recipeCost = (quantity.qty / packageQty.qty) * offer.price;
+  const packsNeeded = offer.isLooseWeight
+    ? 1
+    : Math.max(1, Math.ceil(quantity.qty / packageQty.qty));
+  const basketQuantity = offer.isLooseWeight
+    ? Math.max(quantity.qty, Math.min(100, packageQty.qty))
+    : packsNeeded * packageQty.qty;
+  const basketCost = (basketQuantity / packageQty.qty) * offer.price;
+
+  return {
+    ...offer,
+    packsNeeded,
+    recipeCost: Math.round(recipeCost * 100) / 100,
+    basketCost: Math.round(basketCost * 100) / 100,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Main Recipe Pricing Engine Service
 // ---------------------------------------------------------------------------
@@ -431,9 +538,11 @@ export async function evaluateRecipePricing(
   const evaluations: IngredientEvaluation[] = await Promise.all(
     recipe.recipeIngredient.map(async (rawSupply): Promise<IngredientEvaluation> => {
       const supplyName = rawSupply.name?.trim() || "";
+      const userExcluded =
+        Boolean(supplyName) && excludeList.has(supplyName.toLowerCase());
       const isExcluded =
         !supplyName ||
-        excludeList.has(supplyName.toLowerCase()) ||
+        userExcluded ||
         (rawSupply.identifier &&
           excludeList.has(rawSupply.identifier.toLowerCase()));
 
@@ -453,11 +562,13 @@ export async function evaluateRecipePricing(
           unitText,
         },
         offers: [],
-        status: isExcluded ? "excluded" : "unpriced",
+        status: userExcluded ? "pantry" : isExcluded ? "excluded" : "unpriced",
       };
 
       if (isExcluded) {
-        baseSupply.note = "Excluded by user options";
+        baseSupply.note = userExcluded
+          ? "User marked this ingredient as a pantry staple"
+          : "Excluded by user options";
         return {
           supply: baseSupply,
           offers: [],
@@ -467,20 +578,8 @@ export async function evaluateRecipePricing(
         };
       }
 
-      // Culinary tap water is an assumed household pantry staple at Rs. 0.00
-      const cleanSupplyName = supplyName.toLowerCase().trim();
-      const isCulinaryWater =
-        cleanSupplyName === "water" ||
-        cleanSupplyName === "tap water" ||
-        cleanSupplyName === "cold water" ||
-        cleanSupplyName === "hot water" ||
-        cleanSupplyName === "ice water" ||
-        cleanSupplyName === "warm water" ||
-        cleanSupplyName === "boiling water" ||
-        cleanSupplyName === "filtered water";
-
-      if (isCulinaryWater) {
-        baseSupply.status = "excluded";
+      if (isPantryStaple(supplyName)) {
+        baseSupply.status = "pantry";
         baseSupply.note = "Assumed at home (Rs. 0.00)";
         return {
           supply: baseSupply,
@@ -488,6 +587,19 @@ export async function evaluateRecipePricing(
           requiredQty: scaledQty,
           requiredUnit: unitText,
           isExcluded: true,
+        };
+      }
+
+      const searchQueries = normalizeIngredientQueries(supplyName);
+      if (searchQueries.length === 0) {
+        baseSupply.status = "unavailable";
+        baseSupply.note = "Unavailable / Not Found";
+        return {
+          supply: baseSupply,
+          offers: [],
+          requiredQty: scaledQty,
+          requiredUnit: unitText,
+          isExcluded: false,
         };
       }
 
@@ -499,10 +611,7 @@ export async function evaluateRecipePricing(
       product: typeof products.$inferSelect;
       source: typeof priceSources.$inferSelect | null;
     }> = [];
-    const clean = (supplyName || "")
-      .toLowerCase()
-      .replace(/[^\w\s]/g, " ")
-      .trim();
+    let clean = searchQueries[0];
 
     // Helper: Context-aware food & culinary product filter
     const isFoodProduct = (prodName: string, catPath?: string[] | null) => {
@@ -594,7 +703,8 @@ export async function evaluateRecipePricing(
           /household|beauty|personal|cleaning|laundry|cosmetic|toiletries|pet|health|pharmacy|homeware|lighting|illumination|hardware|stationery|decor|gift|toy|festive/i.test(
             c,
           ),
-        )
+        ) &&
+        !isNonFoodIngredientQuery(clean)
       ) {
         return false;
       }
@@ -2036,6 +2146,29 @@ export async function evaluateRecipePricing(
       return true;
     };
 
+    const relevanceScoreForProduct = (
+      productName: string,
+      categoryPath?: string[] | null,
+    ): number => {
+      let highestScore = 0;
+      const originalQuery = clean;
+      for (const query of searchQueries) {
+        clean = query;
+        if (isFoodProduct(productName, categoryPath)) {
+          highestScore = Math.max(
+            highestScore,
+            scoreProductRelevance(query, productName, categoryPath),
+          );
+        }
+      }
+      clean = originalQuery;
+      return highestScore;
+    };
+    const isRelevantFoodProduct = (
+      productName: string,
+      categoryPath?: string[] | null,
+    ) => relevanceScoreForProduct(productName, categoryPath) > 0;
+
     let traversal: TraversalResolution | null = null;
     let effectiveQty = scaledQty;
     let effectiveUnit = unitText;
@@ -2690,6 +2823,7 @@ export async function evaluateRecipePricing(
         clean.includes("sake");
       const candidates = [
         clean,
+        ...searchQueries,
         ...(SYNONYMS[clean] || []),
         ...(clean.endsWith("s") && !clean.endsWith("ss") && clean.length > 3
           ? [clean.slice(0, -1)]
@@ -2715,14 +2849,21 @@ export async function evaluateRecipePricing(
       ];
 
       // 1. Primary traversal on clean supply name
-      let rawTraversal = await graphTraversal.resolveByNameOrQuery(clean, {
-        allowedSources: allowedSources || undefined,
-      });
-      if (
-        rawTraversal &&
-        rawTraversal.products.some((p) => isFoodProduct(p.name, p.categoryPath))
-      ) {
-        traversal = rawTraversal;
+      let rawTraversalScore = 0;
+      for (const query of searchQueries) {
+        const rawTraversal = await graphTraversal.resolveByNameOrQuery(query, {
+          allowedSources: allowedSources || undefined,
+        });
+        const score = Math.max(
+          0,
+          ...(rawTraversal?.products.map((p) =>
+            relevanceScoreForProduct(p.name, p.categoryPath),
+          ) || []),
+        );
+        if (score > rawTraversalScore && rawTraversal) {
+          traversal = rawTraversal;
+          rawTraversalScore = score;
+        }
       }
 
       // 2. Synonyms traversal: if primary traversal found no products or only resolved to a generic parent/ancestor or non-food items
@@ -2739,7 +2880,9 @@ export async function evaluateRecipePricing(
           });
           if (
             synTraversal &&
-            synTraversal.products.some((p) => isFoodProduct(p.name, p.categoryPath)) &&
+            synTraversal.products.some((p) =>
+              isRelevantFoodProduct(p.name, p.categoryPath),
+            ) &&
             (synTraversal.relation === "direct" ||
               synTraversal.relation === "derivative" ||
               !traversal ||
@@ -2753,17 +2896,21 @@ export async function evaluateRecipePricing(
 
       // 3. Fallback candidate phrases traversal
       if (!traversal || traversal.products.length === 0) {
+        let bestCandidateScore = 0;
         for (const cand of uniqueCandidates) {
           if (cand === clean) continue;
           const candTraversal = await graphTraversal.resolveByNameOrQuery(cand, {
             allowedSources: allowedSources || undefined,
           });
-          if (
-            candTraversal &&
-            candTraversal.products.some((p) => isFoodProduct(p.name, p.categoryPath))
-          ) {
+          const score = Math.max(
+            0,
+            ...(candTraversal?.products.map((p) =>
+              relevanceScoreForProduct(p.name, p.categoryPath),
+            ) || []),
+          );
+          if (candTraversal && score > bestCandidateScore) {
             traversal = candTraversal;
-            break;
+            bestCandidateScore = score;
           }
         }
       }
@@ -2774,7 +2921,7 @@ export async function evaluateRecipePricing(
         traversal.relation !== "ancestor"
       ) {
         const validFoodProducts = traversal.products.filter((p) =>
-          isFoodProduct(p.name, p.categoryPath),
+          isRelevantFoodProduct(p.name, p.categoryPath),
         );
 
         if (validFoodProducts.length > 0) {
@@ -2835,6 +2982,7 @@ export async function evaluateRecipePricing(
 
       // Stage 3: Direct food product search fallback
       if (mappedData.length === 0) {
+        let bestDirectScore = 0;
         for (const cand of uniqueCandidates) {
           const directRows = await db
             .select({
@@ -2849,18 +2997,24 @@ export async function evaluateRecipePricing(
             .limit(20);
 
           const validDirectRows = directRows.filter((r) =>
-            isFoodProduct(r.product.name, r.product.categoryPath),
+            isRelevantFoodProduct(r.product.name, r.product.categoryPath),
           );
-          if (validDirectRows.length > 0) {
+          const score = Math.max(
+            0,
+            ...validDirectRows.map((r) =>
+              relevanceScoreForProduct(r.product.name, r.product.categoryPath),
+            ),
+          );
+          if (validDirectRows.length > 0 && score > bestDirectScore) {
             mappedData = validDirectRows.map((r) => ({
               product: r.product,
               source: r.source,
             }));
+            bestDirectScore = score;
             if (validDirectRows[0].ingredientId) {
               resolvedId = validDirectRows[0].ingredientId;
               baseSupply.identifier = resolvedId;
             }
-            break;
           }
         }
       }
@@ -2908,8 +3062,8 @@ export async function evaluateRecipePricing(
       : mappedData;
 
     if (filteredMapped.length === 0) {
-      baseSupply.status = "unpriced";
-      baseSupply.note = "No products found in selected supermarkets";
+      baseSupply.status = "unavailable";
+      baseSupply.note = "Unavailable / Not Found";
       return {
         supply: baseSupply,
         offers: [],
@@ -3096,6 +3250,7 @@ export async function evaluateRecipePricing(
 
       const offer: Offer = {
         "@type": "Offer",
+        productId: product.id,
         seller: {
           "@type": "Organization",
           name: source?.name || "Unknown Supermarket",
@@ -3153,6 +3308,14 @@ export async function evaluateRecipePricing(
       string,
       { count: number; basketTotal: number; storeName: string }
     > = {};
+    const storeCartLines: Record<
+      string,
+      Array<{
+        offer: Offer;
+        supply: HowToSupply;
+        quantity: StandardizedQty;
+      }>
+    > = {};
 
     for (const item of evaluations) {
       if (item.isExcluded || item.offers.length === 0) continue;
@@ -3160,7 +3323,12 @@ export async function evaluateRecipePricing(
       // Group offers by store for this item, and pick ONLY the cheapest basket offer for each store
       const storeBestForIngredient: Record<
         string,
-        { basketCost: number; recipeCost: number; storeName: string }
+        {
+          basketCost: number;
+          recipeCost: number;
+          storeName: string;
+          offer: Offer;
+        }
       > = {};
 
       for (const offer of item.offers) {
@@ -3179,6 +3347,7 @@ export async function evaluateRecipePricing(
             basketCost: bCost,
             recipeCost: rCost,
             storeName,
+            offer,
           };
         }
       }
@@ -3188,8 +3357,40 @@ export async function evaluateRecipePricing(
           storeCoverage[storeId] = { count: 0, basketTotal: 0, storeName: info.storeName };
         }
         storeCoverage[storeId].count += 1;
-        storeCoverage[storeId].basketTotal += info.basketCost;
+        storeCartLines[storeId] ??= [];
+        storeCartLines[storeId].push({
+          offer: info.offer,
+          supply: item.supply,
+          quantity: quantityForSku(item.supply, info.offer),
+        });
       }
+    }
+
+    for (const [storeId, lines] of Object.entries(storeCartLines)) {
+      const groups = aggregateSkuQuantities(
+        lines.map((line) => ({
+          storeId,
+          productId:
+            line.offer.productId ||
+            line.offer.itemOffered?.sku ||
+            line.offer.itemOffered?.name ||
+            "unknown",
+          quantity: line.quantity.qty,
+          unit: line.quantity.unit,
+          item: line,
+        })),
+      );
+      storeCoverage[storeId].basketTotal = groups.reduce((total, group) => {
+        const firstLine = group.items[0];
+        const offer =
+          group.items.length > 1
+            ? priceAggregatedOffer(firstLine.offer, {
+                qty: group.quantity,
+                unit: group.unit,
+              })
+            : firstLine.offer;
+        return total + (offer.basketCost ?? offer.price);
+      }, 0);
     }
 
     const rankedStores = Object.entries(storeCoverage).sort(([, a], [, b]) => {
@@ -3209,24 +3410,31 @@ export async function evaluateRecipePricing(
   let totalBasketCost = 0;
   let totalPricedItems = 0;
   let defaultCurrency = "LKR";
+  const selectedCartItems: Array<{
+    index: number;
+    supply: HowToSupply;
+    offer: Offer;
+    quantity: StandardizedQty;
+  }> = [];
+  const finalSupplyRows: Array<{ index: number; supply: HowToSupply }> = [];
 
-  for (const item of evaluations) {
+  for (const [index, item] of evaluations.entries()) {
     if (item.isExcluded) {
-      enrichedIngredients.push(item.supply);
+      finalSupplyRows.push({ index, supply: item.supply });
       continue;
     }
 
     if (item.offers.length === 0) {
-      item.supply.status = "unpriced";
-      item.supply.note = "No price available";
-      enrichedIngredients.push(item.supply);
+      item.supply.status = "unavailable";
+      item.supply.note = "Unavailable / Not Found";
+      finalSupplyRows.push({ index, supply: item.supply });
       continue;
     }
 
     // Sort candidate offers based on strategy
     if (strategy === "expensive") {
       item.offers.sort(
-        (a, b) => (b.recipeCost ?? b.price) - (a.recipeCost ?? a.price),
+        (a, b) => getExpensiveStrategyScore(b) - getExpensiveStrategyScore(a),
       );
     } else if (
       strategy === "cheapest_per_unit" ||
@@ -3262,11 +3470,57 @@ export async function evaluateRecipePricing(
     }
 
     const primaryOffer = item.offers[0];
-    defaultCurrency = primaryOffer.priceCurrency;
-
     item.supply.status = "priced";
     item.supply.offers = item.offers;
+    selectedCartItems.push({
+      index,
+      supply: item.supply,
+      offer: primaryOffer,
+      quantity: quantityForSku(item.supply, primaryOffer),
+    });
+  }
 
+  const aggregatedCart = aggregateSkuQuantities(
+    selectedCartItems.map((selected) => ({
+      storeId: selected.offer.seller?.identifier || "unknown",
+      productId:
+        selected.offer.productId ||
+        selected.offer.itemOffered?.sku ||
+        selected.offer.itemOffered?.name ||
+        "unknown",
+      quantity: selected.quantity.qty,
+      unit: selected.quantity.unit,
+      item: selected,
+    })),
+  );
+
+  for (const group of aggregatedCart) {
+    const firstItem = group.items[0];
+    let primaryOffer = firstItem.offer;
+    let supply = firstItem.supply;
+
+    if (group.items.length > 1) {
+      primaryOffer = priceAggregatedOffer(primaryOffer, {
+        qty: group.quantity,
+        unit: group.unit,
+      });
+      const mergedNames = Array.from(
+        new Set(group.items.map((item) => item.supply.name)),
+      );
+      supply = {
+        ...firstItem.supply,
+        name: mergedNames.join(" + "),
+        requiredQuantity: {
+          "@type": "QuantitativeValue",
+          value: Math.round(group.quantity * 100) / 100,
+          unitText: group.unit,
+        },
+        offers: [primaryOffer],
+        note: `Combined quantities for ${mergedNames.join(", ")}`,
+      };
+    }
+
+    defaultCurrency = primaryOffer.priceCurrency;
     totalRecipeCost += primaryOffer.recipeCost ?? primaryOffer.price;
     totalBasketCost += primaryOffer.basketCost ?? primaryOffer.price;
     totalPricedItems += 1;
@@ -3290,8 +3544,15 @@ export async function evaluateRecipePricing(
     storeStats[storeKey].basketSubtotal +=
       primaryOffer.basketCost ?? primaryOffer.price;
 
-    enrichedIngredients.push(item.supply);
+    finalSupplyRows.push({
+      index: Math.min(...group.items.map((item) => item.index)),
+      supply,
+    });
   }
+
+  enrichedIngredients.push(
+    ...finalSupplyRows.sort((a, b) => a.index - b.index).map((row) => row.supply),
+  );
 
   // Round breakdown totals
   const storeBreakdown: Record<string, StoreBreakdown> = {};
