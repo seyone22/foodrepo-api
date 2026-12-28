@@ -489,11 +489,258 @@ async function runStandardTests() {
     `;
     assert(badWaterMappings.length === 0, 'Zero ice confections, mattresses, or heaters mapped to water');
 
+    // 19. Referential & Structural Integrity
+    console.log('\n--- Checking Data Quality: Referential & Structural Integrity ---');
+
+    const orphanMappingsRes = await sql`
+      SELECT count(DISTINCT m.id)::int AS count
+      FROM foodrepo.mappings m
+      CROSS JOIN LATERAL unnest(m.matched_ingredients) AS ing_id
+      LEFT JOIN foodrepo.ingredients i ON i.id = ing_id
+      WHERE i.id IS NULL;
+    `;
+    assert(
+      orphanMappingsRes[0].count === 0,
+      `Zero orphaned ingredient UUIDs in foodrepo.mappings (found ${orphanMappingsRes[0].count})`,
+    );
+
+    const deadRedirectsRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.ingredient_redirects r
+      LEFT JOIN foodrepo.ingredients i ON i.id = r.target_id
+      WHERE i.id IS NULL;
+    `;
+    assert(
+      deadRedirectsRes[0].count === 0,
+      `Zero dead target_ids in foodrepo.ingredient_redirects (found ${deadRedirectsRes[0].count})`,
+    );
+
+    const dupProductMappingsRes = await sql`
+      SELECT count(*)::int AS count
+      FROM (
+        SELECT product_id FROM foodrepo.mappings GROUP BY product_id HAVING count(*) > 1
+      ) t;
+    `;
+    assert(
+      dupProductMappingsRes[0].count === 0,
+      `Zero duplicate mapping rows per product_id (found ${dupProductMappingsRes[0].count})`,
+    );
+
+    const dupIngredientNamesRes = await sql`
+      SELECT count(*)::int AS count
+      FROM (
+        SELECT lower(trim(name)) FROM foodrepo.ingredients GROUP BY 1 HAVING count(*) > 1
+      ) t;
+    `;
+    assert(
+      dupIngredientNamesRes[0].count === 0,
+      `Zero case-insensitive duplicate ingredient names (found ${dupIngredientNamesRes[0].count})`,
+    );
+
+    // 20. Pricing, Currency & Multi-Store Integrity
+    console.log('\n--- Checking Data Quality: Pricing, Currency & Store Integrity ---');
+
+    const zeroPriceRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products
+      WHERE price IS NULL OR price <= 0;
+    `;
+    assert(
+      zeroPriceRes[0].count === 0,
+      `Zero products with null or <= 0 price (found ${zeroPriceRes[0].count})`,
+    );
+
+    const noisyPriceRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products
+      WHERE price IS NOT NULL
+        AND abs(price - round(price::numeric, 2)::double precision) > 0.0001;
+    `;
+    assert(
+      noisyPriceRes[0].count === 0,
+      `Zero products with noisy/concatenated >2-decimal prices (found ${noisyPriceRes[0].count})`,
+    );
+
+    const lassanaCurrencyRes = await sql`
+      SELECT
+        count(*)::int AS total,
+        coalesce(round(avg(p.price)::numeric, 2), 0) AS avg_price,
+        count(*) FILTER (WHERE p.raw::jsonb->>'isLk' = 'false' AND p.price < 50)::int AS usd_leaked
+      FROM foodrepo.products p
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      WHERE ps.name = 'Lassana';
+    `;
+    const lassanaAvg = Number(lassanaCurrencyRes[0].avg_price);
+    assert(
+      lassanaCurrencyRes[0].total > 0 && lassanaAvg >= 200,
+      `Lassana average price is in LKR (>= 200 LKR; actual avg LKR ${lassanaAvg})`,
+    );
+    assert(
+      lassanaCurrencyRes[0].usd_leaked === 0,
+      `Zero Lassana products with unconverted USD prices (isLk=false & price < 50; found ${lassanaCurrencyRes[0].usd_leaked})`,
+    );
+
+    const lassanaLatestHistRes = await sql`
+      SELECT round(avg(ph.price)::numeric, 2) AS avg_price
+      FROM foodrepo.price_histories ph
+      JOIN foodrepo.products p ON p.id = ph.product_id
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      WHERE ps.name = 'Lassana'
+        AND ph.timestamp >= now() - interval '7 days';
+    `;
+    const lassanaHistAvg = Number(lassanaLatestHistRes[0]?.avg_price || 0);
+    assert(
+      lassanaHistAvg >= 200,
+      `Lassana 7-day price_histories avg is in LKR (>= 200 LKR; actual avg LKR ${lassanaHistAvg})`,
+    );
+
+    const storeCountsRes = await sql`
+      SELECT ps.name AS store, count(m.id)::int AS mapped_count
+      FROM foodrepo.price_sources ps
+      JOIN foodrepo.products p ON p.source_id = ps.id
+      JOIN foodrepo.mappings m ON m.product_id = p.id
+      WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+        AND ps.name IN ('Fresh Harvest', 'Lassana', 'OnlineKade', 'Luxe Colombo')
+      GROUP BY ps.name;
+    `;
+    const storeMap = new Map(storeCountsRes.map((r) => [r.store, r.mapped_count]));
+    for (const store of ['Fresh Harvest', 'Lassana', 'OnlineKade', 'Luxe Colombo']) {
+      const cnt = storeMap.get(store) || 0;
+      assert(cnt > 0, `Store "${store}" has active mapped food products (${cnt} mapped)`);
+    }
+
+    // 21. Unit & Quantity Normalization Integrity
+    console.log('\n--- Checking Data Quality: Unit & Quantity Normalization ---');
+
+    const badUnitQtyRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products
+      WHERE unit IS NULL OR trim(unit) = '' OR quantity IS NULL OR quantity <= 0;
+    `;
+    assert(
+      badUnitQtyRes[0].count === 0,
+      `Zero products with missing/empty unit or <= 0 quantity (found ${badUnitQtyRes[0].count})`,
+    );
+
+    const unnormalizedKgRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products p
+      JOIN foodrepo.mappings m ON m.product_id = p.id
+      WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+        AND lower(trim(p.unit)) = 'kg';
+    `;
+    assert(
+      unnormalizedKgRes[0].count === 0,
+      `Zero mapped food products with unnormalized 'kg' unit (found ${unnormalizedKgRes[0].count})`,
+    );
+
+    const lassana1gRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products p
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      WHERE ps.name = 'Lassana'
+        AND lower(trim(p.unit)) = 'g'
+        AND p.quantity < 10;
+    `;
+    assert(
+      lassana1gRes[0].count === 0,
+      `Zero Lassana products with bogus <10g sentinel weight (found ${lassana1gRes[0].count})`,
+    );
+
+    const tinyMlRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.products p
+      JOIN foodrepo.mappings m ON m.product_id = p.id
+      WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+        AND lower(trim(p.unit)) = 'ml'
+        AND p.quantity < 10
+        AND p.price > 500;
+    `;
+    assert(
+      tinyMlRes[0].count === 0,
+      `Zero high-priced mapped liquids with typo <10ml volume (found ${tinyMlRes[0].count})`,
+    );
+
+    // 22. Semantic Mapping Fidelity & Non-Food Guards
+    console.log('\n--- Checking Data Quality: Semantic Fidelity & Non-Food Guards ---');
+
+    const nonFoodMappedRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+        AND lower(p.name) ~ '\\y(detergent|shampoo|conditioner|toothpaste|toothbrush|soap|diaper|sanitary|bleach|disinfectant|mosquito|insecticide|dog food|cat food|cat litter|aluminium foil|aluminum foil|cling wrap|dishwash|laundry|fabric softener|deodorant|perfume|body wash|face wash|body mist|lamp oil|castor oil)\\y';
+    `;
+    assert(
+      nonFoodMappedRes[0].count === 0,
+      `Zero household/personal-care/pet products mapped to food ingredients (found ${nonFoodMappedRes[0].count})`,
+    );
+
+    const bitterGourdStoresRes = await sql`
+      SELECT count(DISTINCT ps.name)::int AS stores
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'bitter gourd';
+    `;
+    assert(
+      bitterGourdStoresRes[0].stores >= 3,
+      `Bitter gourd is mapped across >= 3 stores (actual: ${bitterGourdStoresRes[0].stores} stores)`,
+    );
+
+    const badGoatRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'goat' AND p.name ILIKE '%milk%';
+    `;
+    assert(badGoatRes[0].count === 0, 'Zero goat milk products mapped to goat meat');
+
+    const badSaffronRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'saffron' AND (p.name ILIKE '%pasta%' OR p.name ILIKE '%oats%' OR p.name ILIKE '%noodle%');
+    `;
+    assert(badSaffronRes[0].count === 0, 'Zero pasta/oats/noodle products mapped to saffron');
+
+    const badWoodAppleRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'wood apple'
+        AND (p.name ILIKE '%jam%' OR p.name ILIKE '%nectar%' OR p.name ILIKE '%jelly%' OR p.name ILIKE '%yoghurt%' OR p.name ILIKE '%drink%');
+    `;
+    assert(badWoodAppleRes[0].count === 0, 'Zero jam/nectar/jelly/yoghurt/drink products mapped to raw wood apple');
+
+    const badRoseRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'rose'
+        AND (p.name ILIKE '%rice%' OR p.name ILIKE '%noodle%' OR p.name ILIKE '%mist%' OR p.name ILIKE '%rin%');
+    `;
+    assert(badRoseRes[0].count === 0, 'Zero rice/noodle/body-mist/detergent products mapped to rose');
+
+    const badChocCakeRes = await sql`
+      SELECT count(*)::int AS count
+      FROM foodrepo.mappings m
+      JOIN foodrepo.products p ON p.id = m.product_id
+      JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+      WHERE i.name = 'chocolate cake' AND p.name ILIKE '%biscuit%';
+    `;
+    assert(badChocCakeRes[0].count === 0, 'Zero biscuits mapped to chocolate cake');
+
     console.log(`\n========================================`);
     if (failureCount === 0) {
-      console.log(`ALL 15 STANDARDIZED RECIPE TESTS PASSED (0 failures)`);
+      console.log(`ALL STANDARDIZED RECIPE & DATA QUALITY TESTS PASSED (0 failures)`);
     } else {
-      console.error(`STANDARDIZED RECIPE TESTS FAILED with ${failureCount} failure(s)! STOPPING.`);
+      console.error(`STANDARDIZED RECIPE & DATA QUALITY TESTS FAILED with ${failureCount} failure(s)! STOPPING.`);
     }
     console.log(`========================================\n`);
 
