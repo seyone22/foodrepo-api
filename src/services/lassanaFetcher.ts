@@ -32,6 +32,7 @@ interface LassanaApiProduct {
   outOfStock?: boolean;
   stock?: number | null;
   sellingPriceLk?: number | null;
+  isLk?: boolean | null;
   discountType?: string | null;
   discountValue?: number | null;
   discountedPrice?: number | null;
@@ -62,6 +63,38 @@ export class LassanaFetcher extends SupermarketFetcher {
 
   private API_BASE = "https://api.lassana.com/api/v2";
   private IMAGE_BASE = "https://static.lassana.com";
+  private exchangeRate: number | null = null;
+
+  /**
+   * Lassana geo-detects the caller's IP: from Sri Lanka (`isLk: true`), `sellingPriceLk`
+   * is in LKR; from non-LK IPs (e.g. GitHub Actions US runners), `isLk: false` and
+   * `sellingPriceLk` is returned in USD using Lassana's own `/setup/rate` exchangeRate.
+   */
+  private async fetchSetupRate(): Promise<{ isLk: boolean; exchangeRate: number | null }> {
+    try {
+      const res = await fetch(`${this.API_BASE}/setup/rate`, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        console.warn(`⚠️ Lassana /setup/rate returned HTTP ${res.status}`);
+        return { isLk: true, exchangeRate: null };
+      }
+      const json: any = await res.json();
+      const obj = json?.object;
+      const isLk = obj?.isLk !== false;
+      const rate = Number(obj?.exchangeRate);
+      const validRate = Number.isFinite(rate) && rate > 100 ? rate : null;
+      return { isLk, exchangeRate: validRate };
+    } catch (err: any) {
+      console.warn(`⚠️ Failed to fetch Lassana /setup/rate: ${err.message}`);
+      return { isLk: true, exchangeRate: null };
+    }
+  }
 
   private async ensureSourceId() {
     if (this.sourceId) return;
@@ -148,6 +181,19 @@ export class LassanaFetcher extends SupermarketFetcher {
   async fetchFromSource(params: FetchProductParams = {}): Promise<any[]> {
     await this.ensureSourceId();
 
+    const rateInfo = await this.fetchSetupRate();
+    this.exchangeRate = rateInfo.exchangeRate;
+    if (!rateInfo.isLk) {
+      if (!this.exchangeRate) {
+        throw new Error(
+          "Lassana API returned isLk=false (USD prices) and /setup/rate did not provide a valid LKR exchangeRate; aborting to avoid storing USD as LKR.",
+        );
+      }
+      console.log(
+        `💱 Lassana detected non-LK IP (isLk=false); converting USD prices to LKR using Lassana exchangeRate=${this.exchangeRate}.`,
+      );
+    }
+
     const filterTerm = params.ingredientName?.trim().toLowerCase() || "";
     const seenIds = new Set<number>();
     const allItems: any[] = [];
@@ -174,12 +220,15 @@ export class LassanaFetcher extends SupermarketFetcher {
           const parsedQty = normalizeQuantityUnit(name);
           let quantity = parsedQty.quantity;
           let unit = parsedQty.unit;
+          // Lassana sets freshWeightMeasurement.weight = 1 as a sentinel for per-unit fresh
+          // items (whole coconuts, platters, skewers, veggie packs, hampers, herb bundles).
+          // Legitimate fresh-produce gram weights are always >= 10g (smallest in catalog is 30g).
           const freshWeight = p.productTags?.freshWeightMeasurement?.weight;
           if (
             unit === "unit" &&
             quantity === 1 &&
             typeof freshWeight === "number" &&
-            freshWeight > 0
+            freshWeight >= 10
           ) {
             quantity = freshWeight;
             unit = "g";
@@ -190,6 +239,7 @@ export class LassanaFetcher extends SupermarketFetcher {
             name,
             quantity,
             unit,
+            _exchangeRate: this.exchangeRate,
           });
           subCount++;
         }
@@ -211,15 +261,33 @@ export class LassanaFetcher extends SupermarketFetcher {
       );
     }
 
-    const basePrice = Number(raw.sellingPriceLk ?? 0);
+    const rawBasePrice = Number(raw.sellingPriceLk ?? 0);
     // Lassana's `discountedPrice` is the discount amount deducted from `sellingPriceLk`
     // (e.g., sellingPriceLk: 241, discountPercentage: 10, discountedPrice: 24.1 -> net = 216.9).
-    const discountAmount =
+    const rawDiscountAmount =
       typeof raw.discountedPrice === "number" &&
       raw.discountedPrice > 0 &&
-      raw.discountedPrice < basePrice
+      raw.discountedPrice < rawBasePrice
         ? raw.discountedPrice
         : 0;
+
+    let multiplier = 1;
+    if (raw.isLk === false) {
+      const rate = Number(raw._exchangeRate ?? this.exchangeRate);
+      if (!Number.isFinite(rate) || rate <= 100) {
+        throw new Error(
+          `LassanaFetcher: product ${raw.id} has isLk=false (USD) without a valid exchangeRate`,
+        );
+      }
+      multiplier = rate;
+    }
+
+    const basePrice =
+      multiplier === 1 ? rawBasePrice : Math.round(rawBasePrice * multiplier);
+    const discountAmount =
+      multiplier === 1
+        ? rawDiscountAmount
+        : Math.round(rawDiscountAmount * multiplier);
     const price =
       discountAmount > 0
         ? Math.round((basePrice - discountAmount) * 100) / 100

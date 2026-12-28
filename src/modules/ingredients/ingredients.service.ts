@@ -367,9 +367,102 @@ export class IngredientsService {
 
     // Fallback to vector search if text search yielded nothing and query exists
     if (total === 0 && cleanQuery && cleanQuery !== "%" && !autosuggest) {
-      return this.searchIngredientsVector(cleanQuery, options);
+      try {
+        return await this.searchIngredientsVector(cleanQuery, options);
+      } catch (err: any) {
+        console.warn(
+          `[IngredientsService] Vector search failed for "${cleanQuery}", falling back to token search:`,
+          err?.message || err,
+        );
+        return this.searchIngredientsTokenFallback(cleanQuery, options);
+      }
     }
 
+    const finalResults =
+      includeProducts && results.length > 0
+        ? await this.attachProducts(results)
+        : results;
+
+    return {
+      results: finalResults,
+      page,
+      totalPages: Math.ceil(total / limit) || 0,
+      total,
+    };
+  }
+
+  /**
+   * Tokenized/singularized text fallback used when vector search fails
+   * (e.g. missing/invalid Gemini API key or upstream timeout).
+   */
+  private async searchIngredientsTokenFallback(
+    cleanQuery: string,
+    options: SearchOptions = {},
+  ): Promise<IngredientSearchResponse> {
+    const {
+      page = 1,
+      limit = 20,
+      country,
+      cuisine,
+      region,
+      flavor,
+      includeProducts = false,
+    } = options;
+
+    const tokens = cleanQuery
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+
+    if (tokens.length === 0) {
+      return { results: [], page, totalPages: 0, total: 0 };
+    }
+
+    const offset = (page - 1) * limit;
+    const filters: SQL[] = [];
+
+    for (const token of tokens) {
+      const variants = [token];
+      const lower = token.toLowerCase();
+      if (lower.endsWith("es") && token.length > 4) {
+        variants.push(token.slice(0, -2));
+      }
+      if (lower.endsWith("s") && token.length > 3) {
+        variants.push(token.slice(0, -1));
+      }
+
+      const tokenClauses = variants.map((v) => {
+        const pattern = `%${v}%`;
+        return sql`(${ingredients.name} ILIKE ${pattern} OR EXISTS (SELECT 1 FROM unnest(${ingredients.aliases}) a WHERE a ILIKE ${pattern}))`;
+      });
+
+      filters.push(
+        tokenClauses.length === 1 ? tokenClauses[0] : sql`(${sql.join(tokenClauses, sql` OR `)})`,
+      );
+    }
+
+    if (country) filters.push(sql`${ingredients.country} @> ARRAY[${country}]::text[]`);
+    if (cuisine) filters.push(sql`${ingredients.cuisine} @> ARRAY[${cuisine}]::text[]`);
+    if (region) filters.push(sql`${ingredients.region} @> ARRAY[${region}]::text[]`);
+    if (flavor) filters.push(sql`${ingredients.flavorProfile} @> ARRAY[${flavor}]::text[]`);
+
+    const whereClause = and(...filters);
+
+    const [results, totalResult] = await Promise.all([
+      db
+        .select(ingredientColumns)
+        .from(ingredients)
+        .where(whereClause)
+        .orderBy(asc(ingredients.name))
+        .limit(limit)
+        .offset(offset),
+      db
+        .select({ value: sql<number>`count(*)` })
+        .from(ingredients)
+        .where(whereClause),
+    ]);
+
+    const total = Number(totalResult[0]?.value ?? 0);
     const finalResults =
       includeProducts && results.length > 0
         ? await this.attachProducts(results)

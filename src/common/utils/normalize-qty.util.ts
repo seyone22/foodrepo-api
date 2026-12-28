@@ -175,12 +175,18 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
   }
 
   // Handle simple explicit quantity in name, e.g., "400g", "1kg", "500ml"
-  const qtyMatch = name.match(
-    /(?<![\d.])(\d+(?:\.\d+)?)\s*(g|kg|ml|l|ltrs?|pack|pcs|piece|bottle|bag)\b/i,
+  // Iterate all matches so nutritional claims like "0g Cholesterol 1Kg" or "0g Sugar 500ml"
+  // are skipped in favor of the actual package weight/volume.
+  const qtyMatches = name.matchAll(
+    /(?<![\d.])(\d+(?:\.\d+)?)\s*(g|kg|ml|l|ltrs?|pack|pcs|piece|bottle|bag)\b/gi,
   );
-  if (qtyMatch) {
+  for (const qtyMatch of qtyMatches) {
     const parsedQty = parseFloat(qtyMatch[1]);
     const parsedUnit = qtyMatch[2].toLowerCase();
+
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      continue;
+    }
 
     // Guard against truncated multi-bag/sachet titles (e.g. Keells "Bag Box 1.5G*" or "Tea Bags 2g")
     // where only a single-sachet weight (< 5g) survived truncation and the bag count was cut off.
@@ -357,20 +363,24 @@ export function normalizeQuantityUnit(raw: any): NormalizedQtyUnit {
 export function normalizePrice(raw: any): number {
   if (raw == null) return 0;
 
-  if (typeof raw === "number" && !isNaN(raw)) {
-    return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.round(raw * 100) / 100;
   }
 
-  const str = String(raw)
-    .replace(/[^\d.,]/g, "")
-    .replace(/,/g, "");
-
-  const parsed = parseFloat(str);
-
-  if (isNaN(parsed)) {
+  // Extract only the first numeric price token so multi-price strings
+  // (e.g. OpenCart "₨ 250.20 ₨ 278.00") never concatenate into "250.20278.00".
+  const match = String(raw).match(/\d[\d,]*(?:\.\d+)?/);
+  if (!match) {
     console.warn(`normalizePrice: failed to parse price from "${raw}"`);
     return 0;
   }
 
-  return parsed;
+  const parsed = parseFloat(match[0].replace(/,/g, ""));
+
+  if (!Number.isFinite(parsed)) {
+    console.warn(`normalizePrice: failed to parse price from "${raw}"`);
+    return 0;
+  }
+
+  return Math.round(parsed * 100) / 100;
 }

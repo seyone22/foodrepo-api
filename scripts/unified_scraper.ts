@@ -101,6 +101,7 @@ async function processAndUpsert(
     const sourceId = normalized.sourceId || fetcher.sourceId;
 
     if (!externalId || !sourceId) continue;
+    if (!Number.isFinite(normalized.price) || normalized.price <= 0) continue;
 
     const key = `${externalId}_${sourceId}`;
     validProductsMap.set(key, {

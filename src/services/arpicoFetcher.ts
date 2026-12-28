@@ -158,7 +158,9 @@ export class ArpicoFetcher extends SupermarketFetcher {
 
       cards.forEach((card) => {
         const titleEl = card.querySelector(".caption a, h4 a, .name a, .title a");
-        const priceEl = card.querySelector(".price, .price-new, .price-normal");
+        const priceEl =
+          card.querySelector(".price-new, .price-normal") ||
+          card.querySelector(".price");
         const oldPriceEl = card.querySelector(".price-old");
         const imgEl = card.querySelector("img");
         const linkEl = card.querySelector("a[href*='product_id']");
@@ -197,8 +199,10 @@ export class ArpicoFetcher extends SupermarketFetcher {
       );
     }
 
-    const price = normalizePrice(raw.priceText);
-    const mrp = raw.oldPriceText ? normalizePrice(raw.oldPriceText) : null;
+    const price = Math.round(normalizePrice(raw.priceText) * 100) / 100;
+    const mrp = raw.oldPriceText
+      ? Math.round(normalizePrice(raw.oldPriceText) * 100) / 100
+      : null;
     const { quantity, unit } = normalizeQuantityUnit(raw.title);
 
     const fullUrl = raw.url
