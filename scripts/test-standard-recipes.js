@@ -736,6 +736,262 @@ async function runStandardTests() {
     `;
     assert(badChocCakeRes[0].count === 0, 'Zero biscuits mapped to chocolate cake');
 
+    // 23. Cross-Store Currency, History & Freshness Guards
+    console.log('\n--- Checking Data Quality: Cross-Store Currency, History & Freshness ---');
+
+    const allStoreSanityRes = await sql`
+      SELECT
+        ps.name AS store,
+        count(p.id)::int AS total,
+        round(avg(p.price)::numeric, 2) AS avg_lkr,
+        max(p.updated_at) AS last_updated
+      FROM foodrepo.products p
+      JOIN foodrepo.price_sources ps ON ps.id = p.source_id
+      GROUP BY ps.name;
+    `;
+    const allStoreMap = new Map(allStoreSanityRes.map((r) => [r.store, r]));
+    for (const r of allStoreSanityRes) {
+      assert(
+        Number(r.avg_lkr) >= 150,
+        `Store "${r.store}" avg price is in LKR (>= 150 LKR; actual avg LKR ${r.avg_lkr} across ${r.total} SKUs)`,
+      );
+    }
+
+    const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+    for (const freshStore of ['Keells', 'Arpico', 'SPAR', 'Glomark', 'Luxe Colombo', 'Lassana', 'Fresh Harvest']) {
+      const row = allStoreMap.get(freshStore);
+      const lastMs = row?.last_updated ? new Date(row.last_updated).getTime() : 0;
+      const daysOld = lastMs ? ((Date.now() - lastMs) / (24 * 60 * 60 * 1000)).toFixed(1) : 'never';
+      assert(
+        lastMs >= fiveDaysAgo,
+        `Store "${freshStore}" updated within last 5 days (${daysOld}d ago)`,
+      );
+    }
+
+    const [badHist7dRes, noisyMrpRes] = await Promise.all([
+      sql`
+        SELECT
+          count(*) FILTER (WHERE price IS NULL OR price <= 0)::int AS zero_rows,
+          count(*) FILTER (WHERE price IS NOT NULL AND abs(price - round(price::numeric, 2)::double precision) > 0.0001)::int AS noisy_rows
+        FROM foodrepo.price_histories
+        WHERE timestamp >= now() - interval '7 days';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.products
+        WHERE mrp IS NOT NULL
+          AND abs(mrp - round(mrp::numeric, 2)::double precision) > 0.0001;
+      `,
+    ]);
+    assert(
+      badHist7dRes[0].zero_rows === 0,
+      `Zero <= 0 price_histories rows in last 7 days (found ${badHist7dRes[0].zero_rows})`,
+    );
+    assert(
+      badHist7dRes[0].noisy_rows === 0,
+      `Zero noisy >2-decimal price_histories rows in last 7 days (found ${badHist7dRes[0].noisy_rows})`,
+    );
+    assert(
+      noisyMrpRes[0].count === 0,
+      `Zero products with noisy >2-decimal mrp (found ${noisyMrpRes[0].count})`,
+    );
+
+    // 24. Strict Canonical Unit Enum, Quantity Bounds & Taxonomy Hygiene
+    console.log('\n--- Checking Data Quality: Canonical Units, Quantity Bounds & Taxonomy ---');
+
+    const [nonCanonicalUnitsRes, hugeQtyRes, badIngNameRes, selfRedirRes] = await Promise.all([
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.products p
+        JOIN foodrepo.mappings m ON m.product_id = p.id
+        WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+          AND lower(trim(coalesce(p.unit, ''))) NOT IN ('g', 'ml', 'unit');
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.products p
+        JOIN foodrepo.mappings m ON m.product_id = p.id
+        WHERE coalesce(cardinality(m.matched_ingredients), 0) > 0
+          AND p.quantity > 50000;
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.ingredients
+        WHERE trim(coalesce(name, '')) = '' OR name ~ '%[0-9a-fA-F]{2}';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.ingredient_redirects
+        WHERE source_id = target_id;
+      `,
+    ]);
+    assert(
+      nonCanonicalUnitsRes[0].count === 0,
+      `Zero mapped food products with non-canonical unit outside ('g','ml','unit') (found ${nonCanonicalUnitsRes[0].count})`,
+    );
+    assert(
+      hugeQtyRes[0].count === 0,
+      `Zero mapped food products with absurd quantity > 50,000 g/ml (found ${hugeQtyRes[0].count})`,
+    );
+    assert(
+      badIngNameRes[0].count === 0,
+      `Zero ingredients with blank or URL-encoded names (found ${badIngNameRes[0].count})`,
+    );
+    assert(
+      selfRedirRes[0].count === 0,
+      `Zero self-referencing ingredient_redirects (found ${selfRedirRes[0].count})`,
+    );
+
+    // 25. Sri Lankan Core Staple Floor-Price Sanity (Catches USD/100x Bugs Across All Stores)
+    console.log('\n--- Checking Data Quality: Sri Lankan Core Staple Price Floors ---');
+
+    const stapleFloors = [
+      { name: 'egg', minLkr: 20, label: 'LKR/egg' },
+      { name: 'chicken', minLkr: 50, label: 'LKR/100g' },
+      { name: 'butter', minLkr: 80, label: 'LKR/100g' },
+      { name: 'milk', minLkr: 15, label: 'LKR/100ml' },
+      { name: 'coconut milk', minLkr: 20, label: 'LKR/100ml' },
+      { name: 'coconut oil', minLkr: 30, label: 'LKR/100ml' },
+      { name: 'masoor dal', minLkr: 12, label: 'LKR/100g' },
+      { name: 'garlic', minLkr: 25, label: 'LKR/100g' },
+      { name: 'ginger', minLkr: 15, label: 'LKR/100g' },
+      { name: 'milk powder', minLkr: 40, label: 'LKR/100g' },
+      { name: 'bombay onion', minLkr: 10, label: 'LKR/100g' },
+      { name: 'salt', minLkr: 5, label: 'LKR/100g' },
+    ];
+    const stapleNames = stapleFloors.map((s) => s.name);
+    const stapleMinRes = await sql`
+      WITH per_unit AS (
+        SELECT
+          i.name AS ing,
+          CASE
+            WHEN lower(trim(p.unit)) IN ('g', 'ml') THEN (p.price / p.quantity) * 100
+            WHEN lower(trim(p.unit)) = 'unit' THEN p.price / p.quantity
+            ELSE NULL
+          END AS unit_cost
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = ANY(${stapleNames})
+          AND p.price > 0 AND p.quantity > 0
+      )
+      SELECT ing, count(*)::int AS skus, round(min(unit_cost)::numeric, 2) AS min_cost
+      FROM per_unit
+      WHERE unit_cost IS NOT NULL
+      GROUP BY ing;
+    `;
+    const stapleMinMap = new Map(stapleMinRes.map((r) => [r.ing, r]));
+    for (const s of stapleFloors) {
+      const row = stapleMinMap.get(s.name);
+      const minCost = row ? Number(row.min_cost) : 0;
+      const skus = row ? row.skus : 0;
+      assert(
+        skus > 0 && minCost >= s.minLkr,
+        `Staple "${s.name}" floor >= ${s.minLkr} ${s.label} (actual min: ${minCost} across ${skus} SKUs)`,
+      );
+    }
+
+    // 26. Expanded Semantic Cross-Pollution & Open Market Integrity
+    console.log('\n--- Checking Data Quality: Expanded Semantic & Open Market Integrity ---');
+
+    const [
+      badEggRes,
+      badBerryRes,
+      badPineappleRes,
+      badHazelnutRes,
+      badOilRes,
+      badSpinachRes,
+      badCardamomRes,
+      marketSanityRes,
+    ] = await Promise.all([
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'egg'
+          AND lower(p.name) ~ '\\y(noodle|noodles|pasta|mayo|mayonnaise|biscuit|shampoo|cake|bun|kottu|custard|chocolate|kinder|cadbury)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'berry'
+          AND lower(p.name) ~ '\\y(ice cream|jelly|yoghurt|yogurt|energy drink|soda|chocolate)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'pineapple'
+          AND lower(p.name) ~ '\\y(ice cream|popsicle|hot sauce|energy drink|beer|essence|candy|tisane)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'hazelnut'
+          AND lower(p.name) ~ '\\y(chocolate|spread|syrup|gelato|biscuit|wafer|pastry)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'oil'
+          AND lower(p.name) ~ '\\y(mackerel|hair|cleanser|citronella|castor|lamp|vaporizer)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'spinach'
+          AND lower(p.name) ~ '\\y(pasta|ravioli|tagliatelle|noodle)\\y';
+      `,
+      sql`
+        SELECT count(*)::int AS count
+        FROM foodrepo.mappings m
+        JOIN foodrepo.products p ON p.id = m.product_id
+        JOIN foodrepo.ingredients i ON i.id = m.matched_ingredients[1]
+        WHERE i.name = 'cardamom'
+          AND lower(p.name) ~ '\\y(tea|chai|soanpapadi|candy|biscuit)\\y';
+      `,
+      sql`
+        SELECT
+          (SELECT count(*)::int FROM foodrepo.market_prices WHERE price_min <= 0 OR price_max <= 0) AS bad_market_prices,
+          (SELECT count(*)::int FROM foodrepo.market_commodity_mappings mcm LEFT JOIN foodrepo.ingredients i ON i.id = mcm.ingredient_id WHERE mcm.ingredient_id IS NOT NULL AND i.id IS NULL) AS orphan_market_mappings,
+          (SELECT count(*)::int FROM foodrepo.market_commodity_mappings) AS total_mcm,
+          (SELECT count(*)::int FROM foodrepo.market_commodity_mappings WHERE ingredient_id IS NOT NULL) AS mapped_mcm;
+      `,
+    ]);
+
+    assert(badEggRes[0].count === 0, 'Zero noodles/pasta/mayo/cake/chocolate mapped to raw egg');
+    assert(badBerryRes[0].count === 0, 'Zero ice cream/jelly/yoghurt/energy drink/soda mapped to raw berry');
+    assert(badPineappleRes[0].count === 0, 'Zero ice cream/popsicle/hot sauce/energy drink/beer mapped to raw pineapple');
+    assert(badHazelnutRes[0].count === 0, 'Zero chocolate/spread/syrup/gelato/biscuit mapped to raw hazelnut');
+    assert(badOilRes[0].count === 0, 'Zero mackerel/hair/cleanser/lamp/castor items mapped to oil');
+    assert(badSpinachRes[0].count === 0, 'Zero pasta/ravioli/tagliatelle mapped to raw spinach');
+    assert(badCardamomRes[0].count === 0, 'Zero tea/chai/candy/biscuit mapped to raw cardamom');
+    assert(
+      marketSanityRes[0].bad_market_prices === 0,
+      `Zero <= 0 prices in foodrepo.market_prices (found ${marketSanityRes[0].bad_market_prices})`,
+    );
+    assert(
+      marketSanityRes[0].orphan_market_mappings === 0,
+      `Zero orphaned ingredient_ids in market_commodity_mappings (found ${marketSanityRes[0].orphan_market_mappings})`,
+    );
+    const mcmPct = marketSanityRes[0].total_mcm > 0
+      ? Math.round((marketSanityRes[0].mapped_mcm / marketSanityRes[0].total_mcm) * 100)
+      : 0;
+    assert(
+      mcmPct >= 95,
+      `Open market commodity mapping coverage >= 95% (actual: ${mcmPct}%, ${marketSanityRes[0].mapped_mcm}/${marketSanityRes[0].total_mcm})`,
+    );
+
     console.log(`\n========================================`);
     if (failureCount === 0) {
       console.log(`ALL STANDARDIZED RECIPE & DATA QUALITY TESTS PASSED (0 failures)`);
