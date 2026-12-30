@@ -21,6 +21,7 @@ import { Throttle } from "@nestjs/throttler";
 import { ZodValidationPipe } from "nestjs-zod";
 import { AdminApiKeyGuard } from "../../common/guards/admin-api-key.guard";
 import { InternalOrAdminGuard } from "../../common/guards/internal-or-admin.guard";
+import { convertQuantity } from "../../common/utils/unit-conversion.util";
 import { RecipeAiService } from "../recipes/recipe-ai.service";
 import {
   IngredientMarketPricesQueryDto,
@@ -98,6 +99,108 @@ export class IngredientsController {
     }
 
     return data;
+  }
+
+  @Get("convert")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Convert kitchen and culinary units with ingredient density & piece weight",
+    description:
+      "Converts between mass, volume, and discrete count units using FoodRepo canonical ingredient density (g/ml) and average piece weight (g).",
+  })
+  @ApiQuery({ name: "ingredient", required: false, type: String, description: "Ingredient name, slug, or UUID (e.g. 'all-purpose-flour', 'egg')" })
+  @ApiQuery({ name: "amount", required: true, type: Number, description: "Numeric amount to convert (must be > 0)" })
+  @ApiQuery({ name: "from", required: true, type: String, description: "Source unit (e.g. cup, tbsp, g, kg, oz, lb, ml, l, unit)" })
+  @ApiQuery({ name: "to", required: true, type: String, description: "Target unit (e.g. g, ml, cup, oz, unit)" })
+  @ApiResponse({ status: 200, description: "Converted amount with conversion path and density/piece-weight provenance." })
+  async convertUnits(
+    @Query("ingredient") ingredientQuery?: string,
+    @Query("amount") amountParam?: string,
+    @Query("from") fromUnit?: string,
+    @Query("to") toUnit?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const amount = Number(amountParam);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException("Query parameter 'amount' must be a positive number.");
+    }
+    if (!fromUnit?.trim() || !toUnit?.trim()) {
+      throw new BadRequestException("Query parameters 'from' and 'to' are required.");
+    }
+
+    let matchedIngredient: {
+      id: string;
+      name: string;
+      density?: number | null;
+      averageUnitWeightG?: number | null;
+    } | null = null;
+
+    const cleanIng = ingredientQuery?.trim();
+    if (cleanIng) {
+      try {
+        const direct = await this.ingredientsService.getIngredientById(cleanIng, false);
+        if (direct?.ingredient) {
+          matchedIngredient = {
+            id: direct.ingredient.id,
+            name: direct.ingredient.name,
+            density: direct.ingredient.density ?? null,
+            averageUnitWeightG: direct.ingredient.averageUnitWeightG ?? null,
+          };
+        }
+      } catch {
+        // Fall through to search lookup
+      }
+
+      if (!matchedIngredient) {
+        try {
+          const search = await this.ingredientsService.searchIngredients(
+            cleanIng.replace(/-/g, " "),
+            { page: 1, limit: 1 },
+          );
+          const first = search?.results?.[0];
+          if (first) {
+            matchedIngredient = {
+              id: first.id,
+              name: first.name,
+              density: first.density ?? null,
+              averageUnitWeightG: first.averageUnitWeightG ?? null,
+            };
+          }
+        } catch {
+          // Proceed with raw ingredient name fallback tables
+        }
+      }
+    }
+
+    const conversion = convertQuantity({
+      amount,
+      fromUnit: fromUnit.trim(),
+      toUnit: toUnit.trim(),
+      ingredientName: matchedIngredient?.name || cleanIng?.replace(/-/g, " "),
+      densityGPerMl: matchedIngredient?.density ?? null,
+      averageUnitWeightG: matchedIngredient?.averageUnitWeightG ?? null,
+    });
+
+    if (!conversion) {
+      throw new BadRequestException(
+        `Cannot convert ${amount} '${fromUnit}' to '${toUnit}'${cleanIng ? ` for '${cleanIng}'` : ""} (missing piece weight or unsupported unit).`,
+      );
+    }
+
+    res?.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400");
+    res?.setHeader("X-Caching-Policy", "allowed");
+
+    return {
+      ...conversion,
+      ingredient: matchedIngredient
+        ? {
+            id: matchedIngredient.id,
+            name: matchedIngredient.name,
+          }
+        : cleanIng
+          ? { id: null, name: cleanIng }
+          : null,
+    };
   }
 
   @Get("sitemap")
