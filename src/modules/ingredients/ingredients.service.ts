@@ -17,14 +17,12 @@ import {
   priceHistories,
   priceSources,
   products,
-  queryEmbeddings,
   usdaFoods,
   auditLogs,
 } from "@/database/schema";
 import {
   and,
   asc,
-  cosineDistance,
   desc,
   eq,
   inArray,
@@ -62,9 +60,6 @@ export interface SearchOptions {
   includeProducts?: boolean;
 }
 
-const EMBEDDING_DIMENSIONS = 3072;
-const EMBEDDING_MODEL = "gemini-embedding-001";
-
 const ingredientColumns = {
   id: ingredients.id,
   name: ingredients.name,
@@ -98,35 +93,10 @@ const ingredientColumns = {
 
 @Injectable()
 export class IngredientsService {
-  private ai: GoogleGenAI | null = null;
-
   constructor(
     private readonly imageWaterfallService: ImageWaterfallService,
     private readonly graphTraversalService: GraphTraversalService,
-  ) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      this.ai = new GoogleGenAI({ apiKey });
-    }
-  }
-
-  private async embedText(text: string): Promise<number[]> {
-    if (!this.ai) {
-      throw new Error("GEMINI_API_KEY is not defined in environment");
-    }
-    const response = await this.ai.models.embedContent({
-      model: EMBEDDING_MODEL,
-      contents: text,
-      config: { outputDimensionality: EMBEDDING_DIMENSIONS },
-    });
-    const embeddingValues =
-      (response as any).embeddings?.[0]?.values ||
-      (response as any).embedding?.values;
-    if (!embeddingValues) {
-      throw new Error("Failed to extract embedding values from Gemini API response");
-    }
-    return embeddingValues as number[];
-  }
+  ) {}
 
   async getDescendantIngredientIds(rootId: string): Promise<string[]> {
     const root = await db.query.ingredients.findFirst({
@@ -244,74 +214,7 @@ export class IngredientsService {
     query: string,
     options: SearchOptions = {},
   ): Promise<IngredientSearchResponse> {
-    const {
-      page = 1,
-      limit = 20,
-      country,
-      cuisine,
-      region,
-      flavor,
-      includeProducts = false,
-    } = options;
-
-    const cleanQuery = query.trim();
-    if (!cleanQuery) return { results: [], page: 1, totalPages: 0, total: 0 };
-
-    const offset = (page - 1) * limit;
-
-    const cached = await db
-      .select({ embedding: queryEmbeddings.embedding })
-      .from(queryEmbeddings)
-      .where(eq(queryEmbeddings.query, cleanQuery))
-      .limit(1);
-
-    let queryVector: number[];
-    if (cached.length > 0) {
-      queryVector = cached[0].embedding as number[];
-    } else {
-      queryVector = await this.embedText(cleanQuery);
-      await db
-        .insert(queryEmbeddings)
-        .values({ query: cleanQuery, embedding: queryVector });
-    }
-
-    const filters: SQL[] = [];
-    if (country) filters.push(sql`${ingredients.country} @> ARRAY[${country}]::text[]`);
-    if (cuisine) filters.push(sql`${ingredients.cuisine} @> ARRAY[${cuisine}]::text[]`);
-    if (region) filters.push(sql`${ingredients.region} @> ARRAY[${region}]::text[]`);
-    if (flavor) filters.push(sql`${ingredients.flavorProfile} @> ARRAY[${flavor}]::text[]`);
-
-    const whereClause =
-      filters.length > 0
-        ? and(sql`${ingredients.embedding} IS NOT NULL`, ...filters)
-        : sql`${ingredients.embedding} IS NOT NULL`;
-
-    const [results, totalResult] = await Promise.all([
-      db
-        .select(ingredientColumns)
-        .from(ingredients)
-        .where(whereClause)
-        .orderBy(cosineDistance(ingredients.embedding, queryVector))
-        .limit(limit)
-        .offset(offset),
-      db
-        .select({ value: sql<number>`count(*)` })
-        .from(ingredients)
-        .where(whereClause),
-    ]);
-
-    const total = Number(totalResult[0]?.value ?? 0);
-    const finalResults =
-      includeProducts && results.length > 0
-        ? await this.attachProducts(results)
-        : results;
-
-    return {
-      results: finalResults,
-      page,
-      totalPages: Math.ceil(total / limit) || 0,
-      total,
-    };
+    return this.searchIngredients(query, options);
   }
 
   async searchIngredients(
@@ -365,17 +268,9 @@ export class IngredientsService {
 
     const total = Number(totalResult[0]?.value ?? 0);
 
-    // Fallback to vector search if text search yielded nothing and query exists
-    if (total === 0 && cleanQuery && cleanQuery !== "%" && !autosuggest) {
-      try {
-        return await this.searchIngredientsVector(cleanQuery, options);
-      } catch (err: any) {
-        console.warn(
-          `[IngredientsService] Vector search failed for "${cleanQuery}", falling back to token search:`,
-          err?.message || err,
-        );
-        return this.searchIngredientsTokenFallback(cleanQuery, options);
-      }
+    // Fallback to tokenized/singularized text search (no embeddings)
+    if (total === 0 && cleanQuery && cleanQuery !== "%") {
+      return this.searchIngredientsTokenFallback(cleanQuery, options);
     }
 
     const finalResults =
@@ -424,6 +319,9 @@ export class IngredientsService {
     for (const token of tokens) {
       const variants = [token];
       const lower = token.toLowerCase();
+      if (lower.endsWith("ies") && token.length > 4) {
+        variants.push(token.slice(0, -3) + "y");
+      }
       if (lower.endsWith("es") && token.length > 4) {
         variants.push(token.slice(0, -2));
       }
@@ -573,13 +471,6 @@ export class IngredientsService {
     const name = data.name?.trim();
     if (!name) throw new Error("Ingredient name is required");
 
-    let embedding: number[] | null = null;
-    try {
-      embedding = await this.embedText(name);
-    } catch (err: any) {
-      console.warn(`Embedding generation skipped for "${name}":`, err?.message || err);
-    }
-
     const photoUrl = data.photo?.trim();
 
     const [created] = await db
@@ -601,7 +492,6 @@ export class IngredientsService {
         pronunciation: data.pronunciation?.trim() || null,
         image: photoUrl ? { url: photoUrl, missing: false } : { missing: true },
         derivatives: Array.isArray(data.derivatives) ? data.derivatives : [],
-        embedding,
       })
       .returning();
 
@@ -1452,43 +1342,34 @@ export class IngredientsService {
       return { match: null, confidence: 0 };
     }
 
-    const cached = await db
-      .select({ embedding: queryEmbeddings.embedding })
-      .from(queryEmbeddings)
-      .where(eq(queryEmbeddings.query, cleanQuery))
-      .limit(1);
-
-    let queryVector: number[];
-    if (cached.length > 0) {
-      queryVector = cached[0].embedding as number[];
-    } else {
-      queryVector = await this.embedText(cleanQuery);
-      await db.insert(queryEmbeddings).values({
-        query: cleanQuery,
-        embedding: queryVector,
-      });
-    }
-
-    const similarity = sql<number>`1 - (${cosineDistance(ingredients.embedding, queryVector)})`;
-    const results = await db
-      .select({
-        name: ingredients.name,
-        score: similarity,
-      })
+    const exact = await db
+      .select({ name: ingredients.name })
       .from(ingredients)
-      .orderBy(desc(similarity))
+      .where(sql`LOWER(${ingredients.name}) = LOWER(${cleanQuery})`)
       .limit(1);
 
-    if (results.length === 0) {
-      return { match: null, confidence: 0 };
+    if (exact.length > 0) {
+      return { match: exact[0].name, confidence: 1 };
     }
 
-    const best = results[0];
-    const confidence = Math.min(Math.max(Number(best.score), 0), 1);
-    return {
-      match: best.name,
-      confidence,
-    };
+    const aliasExact = await db
+      .select({ name: ingredients.name })
+      .from(ingredients)
+      .where(
+        sql`EXISTS (SELECT 1 FROM unnest(${ingredients.aliases}) a WHERE LOWER(a) = LOWER(${cleanQuery}))`,
+      )
+      .limit(1);
+
+    if (aliasExact.length > 0) {
+      return { match: aliasExact[0].name, confidence: 0.95 };
+    }
+
+    const fallback = await this.searchIngredients(cleanQuery, { limit: 1 });
+    if (fallback.results.length > 0) {
+      return { match: fallback.results[0].name, confidence: 0.8 };
+    }
+
+    return { match: null, confidence: 0 };
   }
 
   async enhanceIngredients(ids: string[]): Promise<Record<string, any>> {
