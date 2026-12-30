@@ -399,8 +399,12 @@ export class MarketsService {
 
     // 1. Latest LIVE observation per (market, tradeType, source):
     // Exclude monthly historical archives (e.g. WFP HDX) completely from live comparison,
-    // and only pull observations from the last 14 days so stale prices never appear.
-    const latestCutoffDate = new Date(Date.now() - 14 * 86_400_000)
+    // and only pull observations from the last 14 days (daily) or 21 days (weekly bulletins)
+    // so stale prices never appear while weekly bulletins survive holiday weeks.
+    const latestDailyCutoffDate = new Date(Date.now() - 14 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    const latestWeeklyCutoffDate = new Date(Date.now() - 21 * 86_400_000)
       .toISOString()
       .slice(0, 10);
     const rawLatestRows = await db
@@ -439,7 +443,7 @@ export class MarketsService {
       .where(
         and(
           ...baseConditions,
-          gte(marketPrices.priceDate, latestCutoffDate),
+          sql`((${marketPrices.periodType} = 'weekly' AND ${marketPrices.priceDate} >= ${latestWeeklyCutoffDate}) OR (${marketPrices.periodType} <> 'weekly' AND ${marketPrices.priceDate} >= ${latestDailyCutoffDate}))`,
           sql`${marketPrices.periodType} <> 'monthly'`,
           sql`${priceSources.name} <> 'WFP HDX Sri Lanka'`,
         ),
