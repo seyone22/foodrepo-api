@@ -32,6 +32,7 @@ import {
 } from "drizzle-orm";
 import { toPgId } from "@/common/utils/uuid.util";
 import { ImageWaterfallService } from "./image-waterfall.service";
+import { classifyIngredientDietAndAllergens } from "../../common/utils/diet-allergen.util";
 import { GraphTraversalService } from "../graph/graph-traversal.service";
 
 type IngredientRow = typeof ingredients.$inferSelect;
@@ -402,6 +403,14 @@ export class IngredientsService {
         ingredientData.nutrition = nutRow[0];
       }
     }
+
+    ingredientData.dietAndAllergens = classifyIngredientDietAndAllergens({
+      name: ingredientData.name,
+      aliases: ingredientData.aliases,
+      dietaryFlags: ingredientData.dietaryFlags,
+      partOf: ingredientData.partOf,
+      usdaFoodCategory: ingredientData.nutrition?.foodCategory ?? null,
+    });
 
     return ingredientData;
   }
