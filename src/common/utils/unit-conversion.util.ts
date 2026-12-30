@@ -194,11 +194,18 @@ export const AVERAGE_PIECE_WEIGHT_GRAMS: Record<string, number> = {
   "corn chips": 50,
 };
 
+const NON_WHOLE_DERIVATIVE_RE =
+  /\b(milk|oil|cream|butter|flour|powder|sauce|paste|juice|syrup|vinegar|water|extract|essence|sugar|flakes|shredded|desiccated|dried|ground|canned)\b/i;
+
 export function getProducePieceWeightGrams(ingredientName: string): number | null {
   const clean = (ingredientName || "").toLowerCase().trim();
   if (!clean) return null;
   if (AVERAGE_PIECE_WEIGHT_GRAMS[clean]) {
     return AVERAGE_PIECE_WEIGHT_GRAMS[clean];
+  }
+  // Never match whole-fruit/produce piece weights (e.g. coconut=600g) on liquid/processed derivatives (e.g. coconut milk/oil)
+  if (NON_WHOLE_DERIVATIVE_RE.test(clean)) {
+    return null;
   }
   const sortedEntries = Object.entries(AVERAGE_PIECE_WEIGHT_GRAMS).sort(
     (a, b) => b[0].length - a[0].length,

@@ -166,7 +166,10 @@ export class RecipeAnalysisService {
       throw new BadRequestException("No ingredients could be detected in the provided input.");
     }
 
-    let parsedItems: Array<{ name: string; quantity?: { value?: number; unit?: string } }> = [];
+    let parsedItems: Array<{
+      name: string;
+      quantity?: { value?: number; unitText?: string; unit?: string };
+    }> = [];
     try {
       parsedItems = await this.aiService.parseIngredientsToSchemaOrg(rawLines);
     } catch {
@@ -188,7 +191,7 @@ export class RecipeAnalysisService {
         requiredQuantity: {
           "@type": "QuantitativeValue",
           value: item.quantity?.value ?? 1,
-          unitText: item.quantity?.unit ?? "unit",
+          unitText: item.quantity?.unitText || item.quantity?.unit || "unit",
         },
       })),
     };
@@ -226,9 +229,10 @@ export class RecipeAnalysisService {
       }
     }
 
-    // Resolve any remaining ingredients by case-insensitive exact name or alias match
+    // Resolve any remaining ingredients prioritizing exact name match before substring match
     for (const nameLower of unresolvedNames) {
       if (ingByLowerName.has(nameLower)) continue;
+      const singular = nameLower.endsWith("s") ? nameLower.slice(0, -1) : nameLower;
       const rows = await db
         .select({
           ingredient: ingredients,
@@ -237,7 +241,11 @@ export class RecipeAnalysisService {
         .from(ingredients)
         .leftJoin(usdaFoods, eq(ingredients.fdcId, usdaFoods.fdcId))
         .where(
-          sql`lower(${ingredients.name}) = ${nameLower} OR lower(${ingredients.name}) LIKE ${`%${nameLower}%`}`,
+          sql`lower(${ingredients.name}) = ${nameLower} OR lower(${ingredients.name}) = ${singular} OR lower(${ingredients.name}) LIKE ${`%${nameLower}%`}`,
+        )
+        .orderBy(
+          sql`CASE WHEN lower(${ingredients.name}) = ${nameLower} THEN 0 WHEN lower(${ingredients.name}) = ${singular} THEN 1 ELSE 2 END`,
+          sql`length(${ingredients.name}) ASC`,
         )
         .limit(1);
       if (rows.length > 0) {
