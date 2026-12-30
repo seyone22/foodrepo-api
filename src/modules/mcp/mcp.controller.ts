@@ -11,13 +11,29 @@ import {
 } from "@nestjs/common";
 import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { Request, Response } from "express";
+import { ApiKeysService, extractLiveApiKey } from "../api-keys/api-keys.service";
 import { McpService } from "./mcp.service";
-import { verifyMcpAuthHeader } from "./mcp-auth.util";
+import {
+  READ_ONLY_MCP_SCOPES,
+  type McpAuthContext,
+  verifyMcpAuthHeader,
+} from "./mcp-auth.util";
+
+const PUBLIC_DISCOVERY_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "tools/list",
+  "resources/list",
+]);
 
 @ApiTags("MCP")
 @Controller("mcp")
 export class McpController {
-  constructor(private readonly mcpService: McpService) {}
+  constructor(
+    private readonly mcpService: McpService,
+    private readonly apiKeysService: ApiKeysService,
+  ) {}
 
   private getPublicOrigin(req: Request): string {
     const host = req.headers["x-forwarded-host"] || req.headers["host"];
@@ -51,11 +67,44 @@ export class McpController {
     @Res() res: Response,
   ) {
     const origin = this.getPublicOrigin(req);
+    const { method, params, id = null } = body || {};
 
-    // 1. Authenticate Request
-    const auth = verifyMcpAuthHeader(authHeader);
+    res.setHeader("X-Caching-Policy", "allowed");
+
+    // 1. Authenticate Request (OAuth / MCP_API_KEY / self-serve fr_live_... key)
+    let auth: McpAuthContext = verifyMcpAuthHeader(authHeader);
 
     if (!auth.authenticated) {
+      const liveKey = extractLiveApiKey(req.headers);
+      if (liveKey) {
+        const keyResult = await this.apiKeysService.validateAndConsume(liveKey);
+        if (keyResult.valid) {
+          res.setHeader("X-RateLimit-Limit", String(keyResult.monthlyLimit));
+          res.setHeader("X-RateLimit-Remaining", String(keyResult.remaining));
+          res.setHeader("X-RateLimit-Reset", keyResult.resetsAt || "");
+          if (keyResult.exceeded) {
+            return res.status(HttpStatus.TOO_MANY_REQUESTS).json({
+              jsonrpc: "2.0",
+              error: {
+                code: -32002,
+                message: `Monthly API quota (${keyResult.monthlyLimit} requests) exceeded. Resets at ${keyResult.resetsAt}. Upgrade at ${origin}/data.`,
+              },
+              id,
+            });
+          }
+          auth = {
+            authenticated: true,
+            clientId: keyResult.keyPrefix || "api-key-client",
+            scopes: [...READ_ONLY_MCP_SCOPES],
+          };
+        }
+      }
+    }
+
+    const isPublicDiscovery =
+      typeof method === "string" && PUBLIC_DISCOVERY_METHODS.has(method);
+
+    if (!auth.authenticated && !isPublicDiscovery) {
       return res
         .status(HttpStatus.UNAUTHORIZED)
         .header(
@@ -66,13 +115,11 @@ export class McpController {
           jsonrpc: "2.0",
           error: {
             code: -32001,
-            message: "Unauthorized: Valid Bearer token required.",
+            message: `Unauthorized: Provide a Bearer token (OAuth or free self-serve API key from ${origin}/data).`,
           },
-          id: null,
+          id,
         });
     }
-
-    const { method, params, id = null } = body || {};
 
     // Attach MCP metadata for UsageTrackingMiddleware
     const toolName =
@@ -89,13 +136,20 @@ export class McpController {
       }
     }
     (req as any).__mcpMeta = {
-      clientId: auth.clientId || null,
+      clientId: auth.clientId || (isPublicDiscovery ? "public-discovery" : null),
       mcpMethod: typeof method === "string" ? method : null,
       mcpTool: toolName,
       queryHint: hintParts.length > 0 ? hintParts.join("&") : null,
     };
 
     switch (method) {
+      case "ping":
+        return res.json({
+          jsonrpc: "2.0",
+          id,
+          result: {},
+        });
+
       case "initialize":
         return res.json({
           jsonrpc: "2.0",

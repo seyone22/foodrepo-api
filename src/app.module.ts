@@ -13,6 +13,7 @@ import { AdminModule } from "./modules/admin/admin.module";
 import { RecipesModule } from "./modules/recipes/recipes.module";
 import { MarketsModule } from "./modules/markets/markets.module";
 import { McpModule } from "./modules/mcp/mcp.module";
+import { ApiKeysModule } from "./modules/api-keys/api-keys.module";
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { McpModule } from "./modules/mcp/mcp.module";
       },
     ]),
     DatabaseModule,
+    ApiKeysModule,
     IngredientsModule,
     ProductsModule,
     MappingsModule,

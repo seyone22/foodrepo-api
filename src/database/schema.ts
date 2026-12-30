@@ -387,6 +387,42 @@ export const apiUsageLogs = foodrepo.table(
   ],
 );
 
+export const apiKeys = foodrepo.table(
+  "api_keys",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    keyPrefix: varchar("key_prefix", { length: 24 }).notNull(),
+    keyHash: varchar("key_hash", { length: 64 }).notNull().unique(),
+    email: text("email").notNull().unique(),
+    label: text("label"),
+    tier: varchar("tier", { length: 24 }).default("free").notNull(), // free | starter | pro | commercial
+    monthlyLimit: integer("monthly_limit").default(1000).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    lastUsedAt: timestamp("last_used_at"),
+  },
+  (table) => [
+    index("idx_api_keys_email").on(table.email),
+    index("idx_api_keys_tier").on(table.tier),
+  ],
+);
+
+export const apiKeyMonthlyUsage = foodrepo.table(
+  "api_key_monthly_usage",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    apiKeyId: uuid("api_key_id")
+      .references(() => apiKeys.id, { onDelete: "cascade" })
+      .notNull(),
+    yearMonth: varchar("year_month", { length: 7 }).notNull(), // YYYY-MM
+    requestCount: integer("request_count").default(0).notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("uq_api_key_monthly_usage").on(table.apiKeyId, table.yearMonth),
+  ],
+);
+
 // ----------------------------------------------------------------------
 // MARKET & SUNDAY POLA PRICING TABLES
 // ----------------------------------------------------------------------

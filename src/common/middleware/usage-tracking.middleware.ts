@@ -3,6 +3,10 @@ import * as crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 import { db } from "../../database/database.module";
 import { apiUsageLogs } from "../../database/schema";
+import {
+  ApiKeysService,
+  extractLiveApiKey,
+} from "../../modules/api-keys/api-keys.service";
 import { buildProvenanceToken } from "../utils/watermark.util";
 import { isTrustedInternalRequest } from "../guards/internal-auth.util";
 
@@ -151,7 +155,9 @@ function classifyChannel(
 
 @Injectable()
 export class UsageTrackingMiddleware implements NestMiddleware {
-  use(req: Request, res: Response, next: NextFunction): void {
+  constructor(private readonly apiKeysService: ApiKeysService) {}
+
+  async use(req: Request, res: Response, next: NextFunction): Promise<void> {
     const method = (req.method || "GET").toUpperCase();
     const rawPath = (req.originalUrl || req.url || "/").split("?")[0];
 
@@ -165,12 +171,47 @@ export class UsageTrackingMiddleware implements NestMiddleware {
       return;
     }
 
+    if (!rawPath.startsWith("/api/v1/admin")) {
+      res.setHeader("X-Caching-Policy", "allowed");
+    }
+
+    // Validate & track self-serve fr_live_... API keys on REST endpoints
+    // (MCP handles its own key consumption in McpController; /keys/me does not burn quota)
+    if (
+      !rawPath.startsWith("/api/v1/mcp") &&
+      !rawPath.startsWith("/api/v1/keys")
+    ) {
+      const liveKey = extractLiveApiKey(req.headers);
+      if (liveKey) {
+        const keyResult = await this.apiKeysService.validateAndConsume(liveKey);
+        if (!keyResult.valid) {
+          res.status(401).json({
+            error: "Unauthorized",
+            message: "Invalid or revoked FoodRepo API key.",
+          });
+          return;
+        }
+        res.setHeader("X-RateLimit-Limit", String(keyResult.monthlyLimit));
+        res.setHeader("X-RateLimit-Remaining", String(keyResult.remaining));
+        res.setHeader("X-RateLimit-Reset", keyResult.resetsAt || "");
+        (req as any).__apiKeyPrefix = keyResult.keyPrefix;
+        if (keyResult.exceeded) {
+          res.status(429).json({
+            error: "Too Many Requests",
+            message: `Monthly API quota (${keyResult.monthlyLimit} requests) exceeded. Resets at ${keyResult.resetsAt}.`,
+          });
+          return;
+        }
+      }
+    }
+
     const startedAt = Date.now();
     const xff =
       typeof req.headers["x-forwarded-for"] === "string"
         ? req.headers["x-forwarded-for"].split(",")[0]?.trim()
         : undefined;
     const callerKey =
+      (req as any).__apiKeyPrefix ||
       (typeof req.headers["x-api-key"] === "string" && req.headers["x-api-key"].slice(0, 16)) ||
       xff ||
       req.ip ||
@@ -205,7 +246,7 @@ export class UsageTrackingMiddleware implements NestMiddleware {
         durationMs,
         mcpMethod: truncate(mcpMeta?.mcpMethod, 80),
         mcpTool: truncate(mcpMeta?.mcpTool, 80),
-        clientId: truncate(mcpMeta?.clientId, 120),
+        clientId: truncate(mcpMeta?.clientId || (req as any).__apiKeyPrefix, 120),
         ipHash: hashIp(ip),
         userAgent: truncate(userAgent, 160),
         origin: originHost,
