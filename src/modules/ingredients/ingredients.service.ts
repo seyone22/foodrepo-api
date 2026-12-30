@@ -11,15 +11,22 @@ import { db } from "@/database/database.module";
 import {
   DerivativeItem,
   IngredientLink,
+  ingredientNutritionLinks,
   ingredientRedirects,
   ingredients,
   mappings,
   priceHistories,
   priceSources,
   products,
+  regionalNutritionFoods,
   usdaFoods,
   auditLogs,
 } from "@/database/schema";
+import {
+  buildNutritionBundle,
+  isValidRegionalNutritionSource,
+  type RegionalNutritionRow,
+} from "@/common/utils/nutrition-resolver.util";
 import {
   and,
   asc,
@@ -393,6 +400,7 @@ export class IngredientsService {
       ingredientData = withProducts[0];
     }
 
+    let usdaRow: any = null;
     if (ingredientData.fdcId) {
       const nutRow = await db
         .select()
@@ -400,9 +408,38 @@ export class IngredientsService {
         .where(eq(usdaFoods.fdcId, ingredientData.fdcId))
         .limit(1);
       if (nutRow.length > 0) {
-        ingredientData.nutrition = nutRow[0];
+        usdaRow = nutRow[0];
       }
     }
+
+    let regionalRows: RegionalNutritionRow[] = [];
+    try {
+      const links = await db
+        .select({ regional: regionalNutritionFoods })
+        .from(ingredientNutritionLinks)
+        .innerJoin(
+          regionalNutritionFoods,
+          eq(
+            ingredientNutritionLinks.regionalNutritionId,
+            regionalNutritionFoods.id,
+          ),
+        )
+        .where(eq(ingredientNutritionLinks.ingredientId, ingredientData.id));
+      regionalRows = links.map((l) => l.regional);
+    } catch {
+      // Regional tables may not exist prior to migration
+    }
+
+    const nutritionBundle = buildNutritionBundle({
+      usda: usdaRow,
+      regional: regionalRows,
+    });
+    if (nutritionBundle.nutrition) {
+      ingredientData.nutrition = nutritionBundle.nutrition;
+    }
+    ingredientData.nutritionProfiles = nutritionBundle.nutritionProfiles;
+    ingredientData.availableNutritionSources =
+      nutritionBundle.availableNutritionSources;
 
     ingredientData.dietAndAllergens = classifyIngredientDietAndAllergens({
       name: ingredientData.name,
@@ -413,6 +450,66 @@ export class IngredientsService {
     });
 
     return ingredientData;
+  }
+
+  async setRegionalNutritionLink(
+    ingredientId: string,
+    source: string,
+    regionalNutritionId: string | null,
+  ) {
+    if (!isValidRegionalNutritionSource(source)) {
+      throw new BadRequestException(
+        `Invalid regional nutrition source '${source}'. Expected aseanfoods | mri_sl | ifct_2017.`,
+      );
+    }
+    const pgId = toPgId(ingredientId);
+
+    if (!regionalNutritionId) {
+      await db
+        .delete(ingredientNutritionLinks)
+        .where(
+          and(
+            eq(ingredientNutritionLinks.ingredientId, pgId),
+            eq(ingredientNutritionLinks.source, source),
+          ),
+        );
+    } else {
+      const target = await db
+        .select({ id: regionalNutritionFoods.id, source: regionalNutritionFoods.source })
+        .from(regionalNutritionFoods)
+        .where(eq(regionalNutritionFoods.id, regionalNutritionId))
+        .limit(1);
+      if (target.length === 0 || target[0].source !== source) {
+        throw new NotFoundException(
+          `Regional nutrition profile not found for source '${source}'`,
+        );
+      }
+
+      await db
+        .insert(ingredientNutritionLinks)
+        .values({
+          ingredientId: pgId,
+          regionalNutritionId,
+          source,
+          confidence: 1.0,
+          method: "manual",
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            ingredientNutritionLinks.ingredientId,
+            ingredientNutritionLinks.source,
+          ],
+          set: {
+            regionalNutritionId,
+            confidence: 1.0,
+            method: "manual",
+            updatedAt: new Date(),
+          },
+        });
+    }
+
+    return this.getIngredientById(pgId, false);
   }
 
   async getIngredientPrices(ingredientId: string) {
@@ -2467,17 +2564,24 @@ Use valid JSON only.`;
         trim(both '-' from regexp_replace(lower(trim(i.name)), '[^a-z0-9]+', '-', 'g')) AS slug,
         i.image->>'url' AS image_url,
         i.dietary_flags,
-        round(u.protein_g::numeric, 1) AS protein_g,
-        round(u.calories_kcal::numeric, 0) AS calories_kcal,
+        round(coalesce(u.protein_g, rn_asean.protein_g, rn_mri.protein_g, rn_ifct.protein_g)::numeric, 1) AS protein_g,
+        round(coalesce(u.calories_kcal, rn_asean.calories_kcal, rn_mri.calories_kcal, rn_ifct.calories_kcal)::numeric, 0) AS calories_kcal,
         round(d.dcs_price_kg::numeric, 0) AS dcs_price_kg,
         round(coalesce(s.sm_median_kg, sv.sm_median_kg)::numeric, 0) AS sm_median_kg,
         coalesce(s.sm_count, sv.sm_count, 0)::int AS sm_count
       FROM foodrepo.ingredients i
-      JOIN foodrepo.usda_foods u ON u.fdc_id = i.fdc_id
+      LEFT JOIN foodrepo.usda_foods u ON u.fdc_id = i.fdc_id
+      LEFT JOIN foodrepo.ingredient_nutrition_links l_asean ON l_asean.ingredient_id = i.id AND l_asean.source = 'aseanfoods'
+      LEFT JOIN foodrepo.regional_nutrition_foods rn_asean ON rn_asean.id = l_asean.regional_nutrition_id
+      LEFT JOIN foodrepo.ingredient_nutrition_links l_mri ON l_mri.ingredient_id = i.id AND l_mri.source = 'mri_sl'
+      LEFT JOIN foodrepo.regional_nutrition_foods rn_mri ON rn_mri.id = l_mri.regional_nutrition_id
+      LEFT JOIN foodrepo.ingredient_nutrition_links l_ifct ON l_ifct.ingredient_id = i.id AND l_ifct.source = 'ifct_2017'
+      LEFT JOIN foodrepo.regional_nutrition_foods rn_ifct ON rn_ifct.id = l_ifct.regional_nutrition_id
       LEFT JOIN latest_dcs d ON d.ingredient_id = i.id
       LEFT JOIN latest_sm s ON s.ingredient_id = i.id
       LEFT JOIN latest_sm sv ON sv.ingredient_id = i.default_variety_id
-      WHERE (u.protein_g >= 10 OR lower(trim(i.name)) IN ('milk', 'curd', 'tofu', 'yogurt'))
+      WHERE coalesce(u.protein_g, rn_asean.protein_g, rn_mri.protein_g, rn_ifct.protein_g) IS NOT NULL
+        AND (coalesce(u.protein_g, rn_asean.protein_g, rn_mri.protein_g, rn_ifct.protein_g) >= 10 OR lower(trim(i.name)) IN ('milk', 'curd', 'tofu', 'yogurt'))
         AND lower(trim(i.name)) <> ALL(ARRAY[${sql.join(
           excludedSpices.map((s) => sql`${s}`),
           sql`, `,

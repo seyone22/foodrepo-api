@@ -17,7 +17,10 @@ export class UsdaController {
 
   @Get()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: "Search USDA standard reference foods" })
+  @ApiOperation({
+    summary:
+      "Search nutrition foods across USDA, ASEANFOODS, MRI Sri Lanka FCT 2021, and IFCT 2017",
+  })
   async searchFoods(
     @Query(new ZodValidationPipe(searchUsdaQuerySchema))
     queryDto: SearchUsdaQueryDto,
@@ -25,6 +28,7 @@ export class UsdaController {
     const results = await this.usdaService.searchFoods(
       queryDto.query,
       queryDto.limit,
+      queryDto.source,
     );
     return { results };
   }

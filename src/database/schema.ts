@@ -126,6 +126,70 @@ export const usdaFoods = foodrepo.table("usda_foods", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
+export const regionalNutritionFoods = foodrepo.table(
+  "regional_nutrition_foods",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    source: varchar("source", { length: 32 }).notNull(), // 'aseanfoods' | 'mri_sl' | 'ifct_2017'
+    sourceCode: varchar("source_code", { length: 64 }).notNull(),
+    description: text("description").notNull(),
+    localNames: text("local_names").array(),
+    scientificName: text("scientific_name"),
+    foodCategory: text("food_category"),
+    region: varchar("region", { length: 16 }).notNull(), // 'SEA' | 'LK' | 'IN'
+    caloriesKcal: real("calories_kcal"),
+    proteinG: real("protein_g"),
+    fatG: real("fat_g"),
+    carbsG: real("carbs_g"),
+    fiberG: real("fiber_g"),
+    sodiumMg: real("sodium_mg"),
+    sugarG: real("sugar_g"),
+    ediblePortionPct: real("edible_portion_pct"),
+    moistureG: real("moisture_g"),
+    calciumMg: real("calcium_mg"),
+    ironMg: real("iron_mg"),
+    vitaminCMg: real("vitamin_c_mg"),
+    citation: text("citation"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("regional_nutrition_source_code_idx").on(
+      table.source,
+      table.sourceCode,
+    ),
+    index("regional_nutrition_source_idx").on(table.source),
+  ],
+);
+
+export const ingredientNutritionLinks = foodrepo.table(
+  "ingredient_nutrition_links",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ingredientId: uuid("ingredient_id")
+      .references(() => ingredients.id, { onDelete: "cascade" })
+      .notNull(),
+    regionalNutritionId: uuid("regional_nutrition_id")
+      .references(() => regionalNutritionFoods.id, { onDelete: "cascade" })
+      .notNull(),
+    source: varchar("source", { length: 32 }).notNull(), // 'aseanfoods' | 'mri_sl' | 'ifct_2017'
+    confidence: real("confidence"),
+    method: varchar("method", { length: 32 }).default("auto").notNull(), // 'auto' | 'manual'
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("ingredient_nutrition_link_unique_idx").on(
+      table.ingredientId,
+      table.source,
+    ),
+    index("ingredient_nutrition_link_ingredient_idx").on(table.ingredientId),
+    index("ingredient_nutrition_link_regional_idx").on(
+      table.regionalNutritionId,
+    ),
+  ],
+);
+
 export interface IngredientLink {
   id: string | null;
   name: string;
@@ -589,19 +653,71 @@ export const polaPriceSubmissions = foodrepo.table(
 );
 
 // ----------------------------------------------------------------------
+// ISOLATED OPEN FOOD FACTS BARCODE CACHE (ODbL-1.0)
+// Kept strictly separate from proprietary FoodRepo products/ingredients
+// ----------------------------------------------------------------------
+export const offBarcodeCache = foodrepo.table(
+  "off_barcode_cache",
+  {
+    ean: varchar("ean", { length: 14 }).primaryKey(),
+    found: boolean("found").notNull().default(true),
+    productName: text("product_name"),
+    brands: text("brands"),
+    quantity: text("quantity"),
+    countriesTags: text("countries_tags").array(),
+    categoriesTags: text("categories_tags").array(),
+    ingredientsText: text("ingredients_text"),
+    imageUrl: text("image_url"),
+    nutriments: jsonb("nutriments").$type<{
+      caloriesKcal?: number | null;
+      proteinG?: number | null;
+      fatG?: number | null;
+      carbsG?: number | null;
+      fiberG?: number | null;
+      sugarG?: number | null;
+      sodiumMg?: number | null;
+    }>(),
+    fetchedAt: timestamp("fetched_at").defaultNow().notNull(),
+  },
+  (table) => [index("off_barcode_fetched_at_idx").on(table.fetchedAt)],
+);
+
+// ----------------------------------------------------------------------
 // RELATIONS
 // ----------------------------------------------------------------------
 
-export const ingredientRelations = relations(ingredients, ({ one }) => ({
+export const ingredientRelations = relations(ingredients, ({ one, many }) => ({
   nutrition: one(usdaFoods, {
     fields: [ingredients.fdcId],
     references: [usdaFoods.fdcId],
   }),
+  regionalNutritionLinks: many(ingredientNutritionLinks),
 }));
 
 export const usdaFoodsRelations = relations(usdaFoods, ({ many }) => ({
   ingredients: many(ingredients),
 }));
+
+export const regionalNutritionFoodsRelations = relations(
+  regionalNutritionFoods,
+  ({ many }) => ({
+    links: many(ingredientNutritionLinks),
+  }),
+);
+
+export const ingredientNutritionLinksRelations = relations(
+  ingredientNutritionLinks,
+  ({ one }) => ({
+    ingredient: one(ingredients, {
+      fields: [ingredientNutritionLinks.ingredientId],
+      references: [ingredients.id],
+    }),
+    regionalNutrition: one(regionalNutritionFoods, {
+      fields: [ingredientNutritionLinks.regionalNutritionId],
+      references: [regionalNutritionFoods.id],
+    }),
+  }),
+);
 
 export const priceSourceRelations = relations(priceSources, ({ many }) => ({
   products: many(products),

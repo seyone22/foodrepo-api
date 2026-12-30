@@ -8,6 +8,9 @@ export const recipeAnalyzeRequestSchema = z
     ingredients: z.array(z.string().min(1)).max(100).optional(),
     servings: z.number().positive().max(200).optional(),
     includePricing: z.boolean().optional().default(true),
+    preferredNutritionSource: z
+      .enum(["usda", "aseanfoods", "mri_sl", "ifct_2017"])
+      .optional(),
     options: recipePricingOptionsSchema.optional(),
   })
   .refine(

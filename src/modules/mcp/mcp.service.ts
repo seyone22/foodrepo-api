@@ -69,7 +69,7 @@ export class McpService {
       {
         name: "get_ingredient_details",
         description:
-          "Retrieve full canonical specification for an ingredient by UUID, including USDA nutritional facts, flavor pairings, varieties, and culinary derivatives.",
+          "Retrieve full canonical specification for an ingredient by UUID, including multi-source nutrition facts (USDA, ASEANFOODS, MRI Sri Lanka FCT 2021, IFCT 2017), diet/allergen tags, flavor pairings, varieties, and culinary derivatives.",
         annotations: {
           title: "Get Ingredient Details",
           readOnlyHint: true,

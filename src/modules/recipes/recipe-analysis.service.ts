@@ -1,7 +1,16 @@
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/database/database.module";
-import { ingredients, usdaFoods } from "@/database/schema";
+import {
+  ingredientNutritionLinks,
+  ingredients,
+  regionalNutritionFoods,
+  usdaFoods,
+} from "@/database/schema";
+import {
+  buildNutritionBundle,
+  type RegionalNutritionRow,
+} from "@/common/utils/nutrition-resolver.util";
 import { fetchRecipeHtml } from "@/common/utils/recipe-fetcher.util";
 import { convertToGrams } from "@/common/utils/unit-conversion.util";
 import {
@@ -106,6 +115,7 @@ export class RecipeAnalysisService {
       ingredients: inputIngredients,
       servings: explicitServings,
       includePricing = true,
+      preferredNutritionSource,
       options = {},
     } = body;
 
@@ -255,6 +265,36 @@ export class RecipeAnalysisService {
       }
     }
 
+    // Batch-load all regional nutrition links (ASEANFOODS, MRI Sri Lanka, IFCT 2017)
+    const allMatchedIds = Array.from(ingById.keys());
+    const regionalByIngId = new Map<string, RegionalNutritionRow[]>();
+    if (allMatchedIds.length > 0) {
+      try {
+        const regRows = await db
+          .select({
+            ingredientId: ingredientNutritionLinks.ingredientId,
+            regional: regionalNutritionFoods,
+          })
+          .from(ingredientNutritionLinks)
+          .innerJoin(
+            regionalNutritionFoods,
+            eq(
+              ingredientNutritionLinks.regionalNutritionId,
+              regionalNutritionFoods.id,
+            ),
+          )
+          .where(inArray(ingredientNutritionLinks.ingredientId, allMatchedIds));
+
+        for (const r of regRows) {
+          const list = regionalByIngId.get(r.ingredientId) ?? [];
+          list.push(r.regional);
+          regionalByIngId.set(r.ingredientId, list);
+        }
+      } catch {
+        // Regional tables may not exist prior to migration
+      }
+    }
+
     const totals = {
       caloriesKcal: 0,
       proteinG: 0,
@@ -266,6 +306,7 @@ export class RecipeAnalysisService {
     };
 
     let computedNutritionCount = 0;
+    const nutritionSourcesUsed = new Set<string>();
     const classifiedForRecipe: Array<{
       displayName: string;
       classification: ReturnType<typeof classifyIngredientDietAndAllergens>;
@@ -287,24 +328,30 @@ export class RecipeAnalysisService {
         averageUnitWeightG: dbIng?.averageUnitWeightG ?? null,
       });
 
-      const usda = dbIng?.usda ?? null;
-      let nutritionStatus: "computed" | "missing_usda" | "unconverted_unit" = "missing_usda";
+      const nutritionBundle = buildNutritionBundle({
+        usda: dbIng?.usda ?? null,
+        regional: dbIng ? (regionalByIngId.get(dbIng.id) ?? []) : [],
+        preferredSource: preferredNutritionSource ?? null,
+      });
+      const activeNut = nutritionBundle.nutrition;
+      let nutritionStatus: "computed" | "missing_usda" | "unconverted_unit" =
+        "missing_usda";
       let lineNutrition: typeof totals | null = null;
 
-      if (!usda) {
+      if (!activeNut) {
         nutritionStatus = "missing_usda";
       } else if (gramsConv.grams === null) {
         nutritionStatus = "unconverted_unit";
       } else {
         const factor = gramsConv.grams / 100;
         lineNutrition = {
-          caloriesKcal: round1((usda.caloriesKcal ?? 0) * factor),
-          proteinG: round1((usda.proteinG ?? 0) * factor),
-          fatG: round1((usda.fatG ?? 0) * factor),
-          carbsG: round1((usda.carbsG ?? 0) * factor),
-          fiberG: round1((usda.fiberG ?? 0) * factor),
-          sugarG: round1((usda.sugarG ?? 0) * factor),
-          sodiumMg: round1((usda.sodiumMg ?? 0) * factor),
+          caloriesKcal: round1((activeNut.caloriesKcal ?? 0) * factor),
+          proteinG: round1((activeNut.proteinG ?? 0) * factor),
+          fatG: round1((activeNut.fatG ?? 0) * factor),
+          carbsG: round1((activeNut.carbsG ?? 0) * factor),
+          fiberG: round1((activeNut.fiberG ?? 0) * factor),
+          sugarG: round1((activeNut.sugarG ?? 0) * factor),
+          sodiumMg: round1((activeNut.sodiumMg ?? 0) * factor),
         };
         totals.caloriesKcal += lineNutrition.caloriesKcal;
         totals.proteinG += lineNutrition.proteinG;
@@ -315,6 +362,7 @@ export class RecipeAnalysisService {
         totals.sodiumMg += lineNutrition.sodiumMg;
         nutritionStatus = "computed";
         computedNutritionCount += 1;
+        nutritionSourcesUsed.add(activeNut.sourceLabel);
       }
 
       const classification = classifyIngredientDietAndAllergens({
@@ -322,7 +370,7 @@ export class RecipeAnalysisService {
         aliases: dbIng?.aliases ?? null,
         dietaryFlags: dbIng?.dietaryFlags ?? null,
         partOf: dbIng?.partOf ?? null,
-        usdaFoodCategory: usda?.foodCategory ?? null,
+        usdaFoodCategory: activeNut?.foodCategory ?? null,
       });
       classifiedForRecipe.push({
         displayName: supply.name,
@@ -339,6 +387,9 @@ export class RecipeAnalysisService {
         gramsEquivalent: gramsConv.grams !== null ? round1(gramsConv.grams) : null,
         conversionPath: gramsConv.conversionPath,
         nutritionStatus,
+        nutritionSource: activeNut?.source ?? null,
+        nutritionSourceLabel: activeNut?.sourceLabel ?? null,
+        availableNutritionSources: nutritionBundle.availableNutritionSources,
         nutrition: lineNutrition,
         containsAllergens: classification.containsAllergens,
         ...(includePricing
@@ -417,6 +468,7 @@ export class RecipeAnalysisService {
         coveragePct: nutritionCoveragePct,
         computedIngredients: computedNutritionCount,
         totalIngredients: analyzedIngredients.length,
+        sourcesUsed: Array.from(nutritionSourcesUsed),
         total: totalRounded,
         perServing,
         dailyValuesPct,

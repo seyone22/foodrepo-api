@@ -689,6 +689,29 @@ export class IngredientsController {
     };
   }
 
+  @Patch(":id/nutrition")
+  @UseGuards(AdminApiKeyGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      "Link or unlink a regional nutrition profile (aseanfoods, mri_sl, ifct_2017) for an ingredient",
+  })
+  @ApiParam({ name: "id", description: "Ingredient UUID" })
+  async setRegionalNutrition(
+    @Param("id") id: string,
+    @Body() body: { source?: string; regionalNutritionId?: string | null },
+  ) {
+    if (!body?.source) {
+      throw new BadRequestException("Missing 'source' (aseanfoods | mri_sl | ifct_2017)");
+    }
+    const ingredient = await this.ingredientsService.setRegionalNutritionLink(
+      id,
+      body.source,
+      body.regionalNutritionId ?? null,
+    );
+    return { ingredient };
+  }
+
   @Delete(":id")
   @UseGuards(AdminApiKeyGuard)
   @HttpCode(HttpStatus.OK)
