@@ -2,6 +2,7 @@ import {
   type FetchProductParams,
   SupermarketFetcher,
 } from "@/services/supermarketFetcher";
+import { extractValidBarcode } from "@/common/utils/barcode.util";
 import { db } from "@/database/database.module";
 import { priceSources, products } from "@/database/schema";
 import { eq } from "drizzle-orm";
@@ -148,6 +149,7 @@ export class LuxeColomboFetcher extends SupermarketFetcher {
             title,
             vendor: product.vendor || null,
             sku: variant?.sku || null,
+            barcode: variant?.barcode || null,
             priceText: String(priceVal),
             mrpText: variant?.compare_at_price
               ? String(variant.compare_at_price)
@@ -200,6 +202,8 @@ export class LuxeColomboFetcher extends SupermarketFetcher {
       categoryPath: Array.isArray(raw.categoryPath) ? raw.categoryPath : [],
       searchTerms: [raw.title.toLowerCase()],
       sku: raw.sku || null,
+      eanBarcode:
+        extractValidBarcode(raw.barcode) ?? extractValidBarcode(raw.sku),
       url: raw.image || productPageUrl,
       externalId: String(raw.variantId || raw.productId),
       raw: JSON.stringify(raw),

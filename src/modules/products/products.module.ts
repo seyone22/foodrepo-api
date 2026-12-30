@@ -1,10 +1,11 @@
 import { Module } from "@nestjs/common";
+import { BarcodeService } from "./barcode.service";
 import { ProductsController } from "./products.controller";
 import { ProductsService } from "./products.service";
 
 @Module({
   controllers: [ProductsController],
-  providers: [ProductsService],
-  exports: [ProductsService],
+  providers: [ProductsService, BarcodeService],
+  exports: [ProductsService, BarcodeService],
 })
 export class ProductsModule {}

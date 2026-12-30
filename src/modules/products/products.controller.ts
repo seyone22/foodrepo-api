@@ -20,12 +20,16 @@ import {
   SearchProductsQueryDto,
   searchProductsQuerySchema,
 } from "./dto/products.dto";
+import { BarcodeService } from "./barcode.service";
 import { ProductsService } from "./products.service";
 
 @ApiTags("Products")
 @Controller("products")
 export class ProductsController {
-  constructor(private readonly productsService: ProductsService) {}
+  constructor(
+    private readonly productsService: ProductsService,
+    private readonly barcodeService: BarcodeService,
+  ) {}
 
   @Get()
   @HttpCode(HttpStatus.OK)
@@ -75,6 +79,19 @@ export class ProductsController {
       throw new NotFoundException("No unmapped products found");
     }
     return result;
+  }
+
+  @Get("barcode/:ean")
+  @HttpCode(HttpStatus.OK)
+  @Header("Cache-Control", "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400")
+  @Header("X-Caching-Policy", "allowed")
+  @ApiOperation({
+    summary:
+      "Look up a packaged food product by EAN-8, UPC-A, EAN-13, or GTIN-14 barcode (9-chain Sri Lankan retail DB + isolated Open Food Facts fallback)",
+  })
+  @ApiParam({ name: "ean", description: "8, 12, 13, or 14-digit GS1 barcode" })
+  async lookupByBarcode(@Param("ean") ean: string) {
+    return this.barcodeService.lookupByBarcode(ean);
   }
 
   @Get(":id/stock-history")

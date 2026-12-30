@@ -1,5 +1,6 @@
 import { chromium } from "playwright";
 import { SupermarketFetcher } from "@/services/supermarketFetcher";
+import { extractValidBarcode } from "@/common/utils/barcode.util";
 import { db } from "@/database/database.module";
 import { priceSources, products } from "@/database/schema";
 import { eq } from "drizzle-orm";
@@ -159,10 +160,7 @@ export class KeellsFetcher extends SupermarketFetcher {
 
     const item = raw;
 
-    const eanBarcode =
-      item.barcode && /^\d{12,14}$/.test(String(item.barcode).trim())
-        ? String(item.barcode).trim()
-        : null;
+    const eanBarcode = extractValidBarcode(item.barcode);
 
     const mrp =
       item.isPromotionApplied && item.promotionDiscountValue
@@ -188,6 +186,7 @@ export class KeellsFetcher extends SupermarketFetcher {
       url: item.imageUrl || "",
       externalId: item.itemID?.toString(),
       sku: item.itemCode?.toString(),
+      eanBarcode: eanBarcode,
       departmentCode: item.departmentCode,
       subDepartmentCode: raw.categoryDetail?.subDepartmentCode,
       categoryPath: [

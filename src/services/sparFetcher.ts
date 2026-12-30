@@ -1,4 +1,5 @@
 import { SupermarketFetcher } from "@/services/supermarketFetcher";
+import { extractValidBarcode } from "@/common/utils/barcode.util";
 import { db } from "@/database/database.module";
 import { priceSources, products } from "@/database/schema";
 import { eq } from "drizzle-orm";
@@ -154,9 +155,8 @@ export class SparFetcher extends SupermarketFetcher {
       raw.images && raw.images.length > 0 ? raw.images[0].src : null;
 
     const eanBarcode =
-      variant?.sku && /^\d{12,14}$/.test(variant.sku.trim())
-        ? variant.sku.trim()
-        : null;
+      extractValidBarcode(variant?.barcode) ??
+      extractValidBarcode(variant?.sku);
 
     const mrp =
       variant?.compare_at_price != null

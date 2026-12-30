@@ -3,6 +3,7 @@ import { convertQuantity } from "../../common/utils/unit-conversion.util";
 import { IngredientsService } from "../ingredients/ingredients.service";
 import { MarketsService } from "../markets/markets.service";
 import { createPolaSubmissionSchema } from "../markets/dto/markets.dto";
+import { BarcodeService } from "../products/barcode.service";
 import { RecipeAnalysisService } from "../recipes/recipe-analysis.service";
 import { assertScope, McpAuthContext } from "./mcp-auth.util";
 
@@ -11,6 +12,7 @@ export class McpService {
   constructor(
     private readonly ingredientsService: IngredientsService,
     private readonly marketsService: MarketsService,
+    private readonly barcodeService: BarcodeService,
     private readonly recipeAnalysisService: RecipeAnalysisService,
   ) {}
 
@@ -375,6 +377,26 @@ export class McpService {
           },
         },
       },
+      {
+        name: "lookup_barcode",
+        description:
+          "Look up a packaged food product by EAN-8, UPC-A, EAN-13, or GTIN-14 barcode. Checks FoodRepo's live 9-chain Sri Lankan retail database first (returning cross-store prices, canonical ingredient, nutrition, and 25+ diet/allergen flags) and falls back to an isolated Open Food Facts (ODbL-1.0) lookup for international barcodes.",
+        annotations: {
+          title: "Lookup Packaged Food by Barcode (EAN/UPC)",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["barcode"],
+          properties: {
+            barcode: {
+              type: "string",
+              description: "8, 12, 13, or 14-digit GS1 barcode (e.g. '4792024001234' or '3017620422003')",
+            },
+          },
+        },
+      },
     ];
   }
 
@@ -503,6 +525,12 @@ export class McpService {
           servings: args.servings ? Number(args.servings) : undefined,
           includePricing: args.includePricing ?? true,
         });
+      }
+
+      case "lookup_barcode": {
+        assertScope(auth, "read:products");
+        if (!args.barcode) throw new Error("Missing required parameter 'barcode'");
+        return this.barcodeService.lookupByBarcode(String(args.barcode));
       }
 
       default:
