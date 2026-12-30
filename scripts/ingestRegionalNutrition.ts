@@ -1,6 +1,7 @@
 import "dotenv/config";
-import fs from "fs";
-import path from "path";
+import * as fs from "fs";
+import * as path from "path";
+import { sql } from "drizzle-orm";
 import { db } from "../src/database/database.module";
 import { regionalNutritionFoods } from "../src/database/schema";
 import {
@@ -305,23 +306,23 @@ async function main() {
           regionalNutritionFoods.sourceCode,
         ],
         set: {
-          description: regionalNutritionFoods.description,
-          localNames: regionalNutritionFoods.localNames,
-          scientificName: regionalNutritionFoods.scientificName,
-          foodCategory: regionalNutritionFoods.foodCategory,
-          caloriesKcal: regionalNutritionFoods.caloriesKcal,
-          proteinG: regionalNutritionFoods.proteinG,
-          fatG: regionalNutritionFoods.fatG,
-          carbsG: regionalNutritionFoods.carbsG,
-          fiberG: regionalNutritionFoods.fiberG,
-          sodiumMg: regionalNutritionFoods.sodiumMg,
-          sugarG: regionalNutritionFoods.sugarG,
-          ediblePortionPct: regionalNutritionFoods.ediblePortionPct,
-          moistureG: regionalNutritionFoods.moistureG,
-          calciumMg: regionalNutritionFoods.calciumMg,
-          ironMg: regionalNutritionFoods.ironMg,
-          vitaminCMg: regionalNutritionFoods.vitaminCMg,
-          citation: regionalNutritionFoods.citation,
+          description: sql`excluded.description`,
+          localNames: sql`excluded.local_names`,
+          scientificName: sql`excluded.scientific_name`,
+          foodCategory: sql`excluded.food_category`,
+          caloriesKcal: sql`excluded.calories_kcal`,
+          proteinG: sql`excluded.protein_g`,
+          fatG: sql`excluded.fat_g`,
+          carbsG: sql`excluded.carbs_g`,
+          fiberG: sql`excluded.fiber_g`,
+          sodiumMg: sql`excluded.sodium_mg`,
+          sugarG: sql`excluded.sugar_g`,
+          ediblePortionPct: sql`excluded.edible_portion_pct`,
+          moistureG: sql`excluded.moisture_g`,
+          calciumMg: sql`excluded.calcium_mg`,
+          ironMg: sql`excluded.iron_mg`,
+          vitaminCMg: sql`excluded.vitamin_c_mg`,
+          citation: sql`excluded.citation`,
           updatedAt: new Date(),
         },
       });
