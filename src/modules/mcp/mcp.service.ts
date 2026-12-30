@@ -1,7 +1,9 @@
 import { Injectable } from "@nestjs/common";
+import { convertQuantity } from "../../common/utils/unit-conversion.util";
 import { IngredientsService } from "../ingredients/ingredients.service";
 import { MarketsService } from "../markets/markets.service";
 import { createPolaSubmissionSchema } from "../markets/dto/markets.dto";
+import { RecipeAnalysisService } from "../recipes/recipe-analysis.service";
 import { assertScope, McpAuthContext } from "./mcp-auth.util";
 
 @Injectable()
@@ -9,6 +11,7 @@ export class McpService {
   constructor(
     private readonly ingredientsService: IngredientsService,
     private readonly marketsService: MarketsService,
+    private readonly recipeAnalysisService: RecipeAnalysisService,
   ) {}
 
   getToolsList() {
@@ -302,6 +305,76 @@ export class McpService {
           },
         },
       },
+      {
+        name: "convert_units",
+        description:
+          "Convert kitchen and culinary units (mass, volume, and discrete count) using FoodRepo canonical ingredient density (g/ml) and average piece weights (g).",
+        annotations: {
+          title: "Convert Culinary Units",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["amount", "from", "to"],
+          properties: {
+            ingredient: {
+              type: "string",
+              description: "Ingredient name, slug, or UUID (e.g. 'all-purpose-flour', 'egg', 'milk')",
+            },
+            amount: {
+              type: "number",
+              description: "Positive numeric amount to convert",
+            },
+            from: {
+              type: "string",
+              description: "Source unit (e.g. cup, tbsp, g, kg, oz, lb, ml, l, unit)",
+            },
+            to: {
+              type: "string",
+              description: "Target unit (e.g. g, ml, cup, oz, unit)",
+            },
+          },
+        },
+      },
+      {
+        name: "analyze_recipe",
+        description:
+          "Analyze a recipe (URL, raw text, or ingredient list) in a single call to return per-serving USDA nutrition (%DV), 25+ deterministic diet/allergen flags with triggers, and optional live 9-chain Sri Lankan retail pricing.",
+        annotations: {
+          title: "Analyze Recipe Nutrition, Allergens & Cost",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            url: {
+              type: "string",
+              description: "Public recipe URL to fetch and analyze",
+            },
+            rawText: {
+              type: "string",
+              description: "Raw recipe text or newline-separated ingredient list",
+            },
+            ingredients: {
+              type: "array",
+              items: { type: "string" },
+              description: "Array of ingredient lines (e.g. ['250g masoor dal', '200ml coconut milk', '2 eggs'])",
+            },
+            servings: {
+              type: "number",
+              default: 4,
+              description: "Number of servings for per-serving nutrition and cost calculations",
+            },
+            includePricing: {
+              type: "boolean",
+              default: true,
+              description: "Include live 9-chain Sri Lankan supermarket pricing breakdown",
+            },
+          },
+        },
+      },
     ];
   }
 
@@ -383,6 +456,53 @@ export class McpService {
         assertScope(auth, "read:products");
         const parsed = createPolaSubmissionSchema.parse(args);
         return this.marketsService.createPolaSubmission(parsed);
+      }
+
+      case "convert_units": {
+        assertScope(auth, "read:ingredients");
+        const amount = Number(args.amount);
+        if (!Number.isFinite(amount) || amount <= 0) {
+          throw new Error("Parameter 'amount' must be a positive number");
+        }
+        if (!args.from || !args.to) {
+          throw new Error("Parameters 'from' and 'to' are required");
+        }
+        let matched: any = null;
+        if (args.ingredient) {
+          try {
+            const search = await this.ingredientsService.searchIngredients(
+              String(args.ingredient).replace(/-/g, " "),
+              { page: 1, limit: 1 },
+            );
+            matched = search?.results?.[0] ?? null;
+          } catch {}
+        }
+        const converted = convertQuantity({
+          amount,
+          fromUnit: String(args.from),
+          toUnit: String(args.to),
+          ingredientName: matched?.name || (args.ingredient ? String(args.ingredient) : undefined),
+          densityGPerMl: matched?.density ?? null,
+          averageUnitWeightG: matched?.averageUnitWeightG ?? null,
+        });
+        if (!converted) {
+          throw new Error(`Cannot convert ${amount} ${args.from} to ${args.to}`);
+        }
+        return {
+          ...converted,
+          ingredient: matched ? { id: matched.id, name: matched.name } : null,
+        };
+      }
+
+      case "analyze_recipe": {
+        assertScope(auth, "read:recipes");
+        return this.recipeAnalysisService.analyzeRecipe({
+          url: args.url || undefined,
+          rawText: args.rawText || undefined,
+          ingredients: Array.isArray(args.ingredients) ? args.ingredients : undefined,
+          servings: args.servings ? Number(args.servings) : undefined,
+          includePricing: args.includePricing ?? true,
+        });
       }
 
       default:

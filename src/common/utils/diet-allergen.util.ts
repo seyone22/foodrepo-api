@@ -198,6 +198,10 @@ export function classifyIngredientDietAndAllergens(
   const isSoy = SOY_RE.test(nameLower) || SOY_RE.test(corpus);
   const isSesame = SESAME_RE.test(nameLower) || SESAME_RE.test(corpus);
 
+  const isPureEggName =
+    /\b(eggs?|biththara)\b/i.test(nameLower) &&
+    !/\b(bacon|ham|pork|beef|sausage|meat)\b/i.test(nameLower);
+
   const isPork =
     !PORK_EXCLUDE_RE.test(nameLower) &&
     (hasAny(nameLower, PORK_RE, PORK_EXCLUDE_RE) ||
@@ -205,7 +209,8 @@ export function classifyIngredientDietAndAllergens(
 
   const isMeat =
     isPork ||
-    (!MEAT_EXCLUDE_RE.test(nameLower) &&
+    (!isPureEggName &&
+      !MEAT_EXCLUDE_RE.test(nameLower) &&
       (hasAny(nameLower, MEAT_RE, MEAT_EXCLUDE_RE) ||
         hasAny(corpus, MEAT_RE, MEAT_EXCLUDE_RE)));
 

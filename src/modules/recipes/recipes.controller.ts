@@ -21,7 +21,12 @@ import {
   type SchemaOrgRecipe,
   recipePricingRequestSchema,
 } from "./dto/recipePricing.dto";
+import {
+  type RecipeAnalyzeRequest,
+  recipeAnalyzeRequestSchema,
+} from "./dto/recipe-analyze.dto";
 import { RecipeAiService } from "./recipe-ai.service";
+import { RecipeAnalysisService } from "./recipe-analysis.service";
 import { evaluateRecipePricing } from "./recipe-pricing.service";
 import { fetchRecipeHtml } from "@/common/utils/recipe-fetcher.util";
 
@@ -60,7 +65,30 @@ function extractRecipeJsonLd(html: string): Record<string, unknown> | null {
 @ApiTags("Recipes")
 @Controller("recipes")
 export class RecipesController {
-  constructor(private readonly aiService: RecipeAiService) {}
+  constructor(
+    private readonly aiService: RecipeAiService,
+    private readonly analysisService: RecipeAnalysisService,
+  ) {}
+
+  @Post("analyze")
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @Header("X-Caching-Policy", "allowed")
+  @ApiOperation({
+    summary: "Analyze recipe nutrition, diet/allergen tags, and live retail pricing in one call",
+    description:
+      "Accepts a recipe URL, raw text, or ingredient string array and returns per-serving USDA nutrition (%DV), 25+ deterministic diet/allergen labels with trigger attribution, and optional live 9-chain Sri Lankan retail pricing.",
+  })
+  @ApiResponse({
+    status: 200,
+    description: "Unified recipe nutrition, diet/allergen classification, and live pricing payload.",
+  })
+  async analyzeRecipe(
+    @Body(new ZodValidationPipe(recipeAnalyzeRequestSchema))
+    body: RecipeAnalyzeRequest,
+  ) {
+    return this.analysisService.analyzeRecipe(body);
+  }
 
   @Post("pricing")
   @HttpCode(HttpStatus.OK)

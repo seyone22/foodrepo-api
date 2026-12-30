@@ -34,6 +34,18 @@ describe("diet-allergen.util", () => {
     expect(ghee.dietLabels).not.toContain("vegan");
   });
 
+  it("classifies egg with poultry alias as pescatarian and vegetarian (not meat)", () => {
+    const res = classifyIngredientDietAndAllergens({
+      name: "egg",
+      aliases: ["chicken egg", "biththara"],
+      usdaFoodCategory: "Dairy and Egg Products",
+    });
+    expect(res.containsAllergens).toEqual(["egg"]);
+    expect(res.dietLabels).toContain("vegetarian");
+    expect(res.dietLabels).toContain("pescatarian");
+    expect(res.nonCompliantReasons.vegan).toBe("Contains egg");
+  });
+
   it("classifies eggplant as egg-free and vegan", () => {
     const res = classifyIngredientDietAndAllergens({ name: "eggplant", aliases: ["brinjal"] });
     expect(res.containsAllergens).toEqual([]);
