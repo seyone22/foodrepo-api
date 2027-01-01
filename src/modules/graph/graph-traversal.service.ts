@@ -1263,6 +1263,7 @@ export class GraphTraversalService {
         partOf: ingredients.partOf,
         usedIn: ingredients.usedIn,
         derivatives: ingredients.derivatives,
+        varieties: ingredients.varieties,
         substitutes: ingredients.substitutes,
         pairsWith: ingredients.pairsWith,
       })
@@ -1285,15 +1286,27 @@ export class GraphTraversalService {
       }
     } catch {}
 
-    const parentIds = new Set(this.extractIds(target.partOf));
-    const derivativeIds = new Set(this.extractIds(target.derivatives));
-    const substituteIds = new Set(this.extractIds(target.substitutes));
+    const inferCat = (t: string): string | null => {
+      const low = t.toLowerCase();
+      if (catMap.has(low)) return catMap.get(low)!;
+      if (/(cocktail|smoothie|juice|milkshake|tea|coffee|latte|espresso|mocha|liqueur|wine|beer|cider|punch|lemonade|drink|beverage|infusion|soda|mocktail|sangria|spritz)/.test(low)) return "beverage";
+      if (/(bread|cake|cookie|pastry|pastries|tart|muffin|cupcake|brownie|pie|biscuit|scone|croissant|brioche|waffle|pancake|crepe|baking|donut|doughnut|bagel|focaccia|pizza|flatbread|filling)/.test(low)) return "bakery & pastry";
+      if (/(dessert|ice cream|sorbet|gelato|pudding|mousse|frosting|icing|truffle|fudge|candy|confection|tiramisu|trifle|custard|cheesecake|parfait|compote|caramel|ganache|jam|jelly|marmalade|preserve|syrup|tapioca pearl)/.test(low)) return "confectionery & dessert";
+      if (/(sauce|marinade|dressing|vinaigrette|gravy|dip|salsa|chutney|relish|condiment|pesto|aioli|mayo|spread|paste|brine|glaze|roux|seasoning)/.test(low)) return "sauce, condiment & marinade";
+      if (/(cheese board|charcuterie|nachos|appetizer|snack|chip|fries|bruschetta|crostini|canape|tapas|mezze|popcorn|pretzel|cracker)/.test(low)) return "snack & appetizer";
+      if (/(spice|rub|garnish|topping|stock|broth)/.test(low)) return "seasoning & garnish";
+      if (/(curry|stew|soup|salad|stir-fry|pasta|risotto|taco|sandwich|burger|casserole|roast|braise|paella|lasagna|gumbo|pepperpot|mallung|manioc)/.test(low)) return "savory dish";
+      return null;
+    };
 
-    // Find children (ingredients whose partOf points to target) & siblings (share a non-Tier1 parent)
+    const derivativeIds = new Set(this.extractIds(target.derivatives));
+    const varietyIds = new Set(this.extractIds(target.varieties));
+
+    // Only traverse forms OF this ingredient (children in partOf, derivatives, and varieties) — NOT unrelated siblings!
     const relatedNodes: Array<{
       id: string;
       name: string;
-      relation: "child" | "sibling" | "derivative" | "substitute";
+      relation: "child" | "derivative" | "variety";
       cuisines: string[];
       usedIn: string[];
     }> = [];
@@ -1302,11 +1315,10 @@ export class GraphTraversalService {
     for (const r of rows) {
       if (seenRel.has(r.id)) continue;
       const rParents = this.extractIds(r.partOf);
-      let relation: "child" | "sibling" | "derivative" | "substitute" | null = null;
+      let relation: "child" | "derivative" | "variety" | null = null;
       if (rParents.includes(target.id)) relation = "child";
       else if (derivativeIds.has(r.id)) relation = "derivative";
-      else if (substituteIds.has(r.id)) relation = "substitute";
-      else if (rParents.some((pid) => parentIds.has(pid))) relation = "sibling";
+      else if (varietyIds.has(r.id)) relation = "variety";
 
       if (relation && (r.usedIn?.length || 0) > 0) {
         seenRel.add(r.id);
@@ -1322,7 +1334,7 @@ export class GraphTraversalService {
 
     const directUses = (target.usedIn || []).map((term) => ({
       term,
-      category: catMap.get(term.toLowerCase()) || null,
+      category: inferCat(term),
     }));
 
     const directSet = new Set((target.usedIn || []).map((u) => u.toLowerCase()));
@@ -1337,10 +1349,12 @@ export class GraphTraversalService {
     const seenIdea = new Set<string>(directSet);
 
     for (const rel of relatedNodes.slice(0, 40)) {
+      const relNameLow = rel.name.toLowerCase();
       for (const u of rel.usedIn) {
-        const key = u.toLowerCase();
-        if (seenIdea.has(key)) continue;
-        // If homeCuisine is specified, prefer nodes from outside homeCuisine
+        const key = u.toLowerCase().trim();
+        if (!key || seenIdea.has(key)) continue;
+        // Skip self-referential labels (e.g. "tapioca" on "cooking tapioca")
+        if (key === relNameLow || relNameLow.endsWith(` ${key}`)) continue;
         const hasOtherCuisine =
           !homeLower ||
           rel.cuisines.some((c) => c.toLowerCase() !== homeLower);
@@ -1348,9 +1362,9 @@ export class GraphTraversalService {
         seenIdea.add(key);
         newIdeas.push({
           term: u,
-          category: catMap.get(key) || null,
+          category: inferCat(key),
           viaIngredient: { id: rel.id, name: rel.name, relation: rel.relation },
-          cuisines: rel.cuisines.slice(0, 6),
+          cuisines: rel.cuisines.filter((c) => c.toLowerCase() !== "global").slice(0, 3),
         });
       }
     }
