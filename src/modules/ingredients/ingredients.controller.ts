@@ -537,6 +537,26 @@ export class IngredientsController {
     return result;
   }
 
+  @Get(":id/discover")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Discover cross-cuisine uses & culinary ideas for an ingredient (including aliases like 'dehi' -> 'key lime')",
+  })
+  @ApiParam({ name: "id", description: "Ingredient UUID, canonical name, or local alias (e.g. 'dehi', 'raja ala', 'manyokka')" })
+  @ApiQuery({ name: "homeCuisine", required: false, type: String, description: "Optional home cuisine to filter/highlight foreign ideas (e.g. 'Sri Lankan')" })
+  @ApiResponse({ status: 200, description: "Cross-cuisine uses, aliases, pairings, and ideas from botanical relatives." })
+  @ApiResponse({ status: 404, description: "Ingredient not found." })
+  async discoverIngredientUses(
+    @Param("id") id: string,
+    @Query("homeCuisine") homeCuisine?: string,
+  ) {
+    const result = await this.graphTraversalService.discoverIngredientUses(id, homeCuisine);
+    if (!result) {
+      throw new NotFoundException(`Ingredient '${id}' not found`);
+    }
+    return result;
+  }
+
   @Get(":id")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({

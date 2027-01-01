@@ -1251,4 +1251,126 @@ export class GraphTraversalService {
       path,
     };
   }
+
+  async discoverIngredientUses(idOrQuery: string, homeCuisine?: string) {
+    const rows = await db
+      .select({
+        id: ingredients.id,
+        name: ingredients.name,
+        aliases: ingredients.aliases,
+        country: ingredients.country,
+        cuisine: ingredients.cuisine,
+        partOf: ingredients.partOf,
+        usedIn: ingredients.usedIn,
+        derivatives: ingredients.derivatives,
+        substitutes: ingredients.substitutes,
+        pairsWith: ingredients.pairsWith,
+      })
+      .from(ingredients);
+
+    const resolved = await this.resolveIngredientNode(idOrQuery, rows);
+    if (!resolved) return null;
+
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const target = byId.get(resolved.id)!;
+
+    const catMap = new Map<string, string>();
+    try {
+      const res = await db.execute(sql`SELECT term, category FROM foodrepo.culinary_uses`);
+      const catRows =
+        (res as unknown as { rows?: Array<{ term: string; category: string }> }).rows ||
+        (Array.isArray(res) ? res : []);
+      for (const cr of catRows as Array<{ term: string; category: string }>) {
+        if (cr.term && cr.category) catMap.set(cr.term, cr.category);
+      }
+    } catch {}
+
+    const parentIds = new Set(this.extractIds(target.partOf));
+    const derivativeIds = new Set(this.extractIds(target.derivatives));
+    const substituteIds = new Set(this.extractIds(target.substitutes));
+
+    // Find children (ingredients whose partOf points to target) & siblings (share a non-Tier1 parent)
+    const relatedNodes: Array<{
+      id: string;
+      name: string;
+      relation: "child" | "sibling" | "derivative" | "substitute";
+      cuisines: string[];
+      usedIn: string[];
+    }> = [];
+
+    const seenRel = new Set<string>([target.id]);
+    for (const r of rows) {
+      if (seenRel.has(r.id)) continue;
+      const rParents = this.extractIds(r.partOf);
+      let relation: "child" | "sibling" | "derivative" | "substitute" | null = null;
+      if (rParents.includes(target.id)) relation = "child";
+      else if (derivativeIds.has(r.id)) relation = "derivative";
+      else if (substituteIds.has(r.id)) relation = "substitute";
+      else if (rParents.some((pid) => parentIds.has(pid))) relation = "sibling";
+
+      if (relation && (r.usedIn?.length || 0) > 0) {
+        seenRel.add(r.id);
+        relatedNodes.push({
+          id: r.id,
+          name: r.name,
+          relation,
+          cuisines: r.cuisine || [],
+          usedIn: r.usedIn || [],
+        });
+      }
+    }
+
+    const directUses = (target.usedIn || []).map((term) => ({
+      term,
+      category: catMap.get(term.toLowerCase()) || null,
+    }));
+
+    const directSet = new Set((target.usedIn || []).map((u) => u.toLowerCase()));
+    const homeLower = homeCuisine?.trim().toLowerCase();
+
+    const newIdeas: Array<{
+      term: string;
+      category: string | null;
+      viaIngredient: { id: string; name: string; relation: string };
+      cuisines: string[];
+    }> = [];
+    const seenIdea = new Set<string>(directSet);
+
+    for (const rel of relatedNodes.slice(0, 40)) {
+      for (const u of rel.usedIn) {
+        const key = u.toLowerCase();
+        if (seenIdea.has(key)) continue;
+        // If homeCuisine is specified, prefer nodes from outside homeCuisine
+        const hasOtherCuisine =
+          !homeLower ||
+          rel.cuisines.some((c) => c.toLowerCase() !== homeLower);
+        if (!hasOtherCuisine) continue;
+        seenIdea.add(key);
+        newIdeas.push({
+          term: u,
+          category: catMap.get(key) || null,
+          viaIngredient: { id: rel.id, name: rel.name, relation: rel.relation },
+          cuisines: rel.cuisines.slice(0, 6),
+        });
+      }
+    }
+
+    return {
+      query: idOrQuery,
+      ingredient: {
+        id: target.id,
+        name: target.name,
+        aliases: target.aliases || [],
+        countries: target.country || [],
+        cuisines: target.cuisine || [],
+        pairsWith: (target.pairsWith || [])
+          .map((p: IngredientLink | string) =>
+            typeof p === "string" ? p : p.name,
+          )
+          .filter(Boolean),
+      },
+      directUses,
+      newIdeasFromRelatives: newIdeas.slice(0, 30),
+    };
+  }
 }

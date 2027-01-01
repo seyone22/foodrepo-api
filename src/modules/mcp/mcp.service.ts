@@ -448,6 +448,30 @@ export class McpService {
           },
         },
       },
+      {
+        name: "discover_ingredient_uses",
+        description:
+          "Discover cross-cuisine uses, local aliases (e.g. 'dehi' -> 'key lime', 'raja ala' -> 'ube'), flavor pairings, and new cooking ideas from botanical relatives and derivatives.",
+        annotations: {
+          title: "Discover Cross-Cuisine Ingredient Uses",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: {
+              type: "string",
+              description: "Ingredient UUID, canonical name, or local alias (e.g. 'dehi', 'raja ala', 'manyokka')",
+            },
+            homeCuisine: {
+              type: "string",
+              description: "Optional home cuisine to highlight foreign/new cooking ideas (e.g. 'Sri Lankan')",
+            },
+          },
+        },
+      },
     ];
   }
 
@@ -600,6 +624,17 @@ export class McpService {
         assertScope(auth, "read:ingredients");
         if (!args.id) throw new Error("Missing required parameter 'id'");
         const result = await this.graphTraversalService.getIngredientLineage(String(args.id));
+        if (!result) throw new Error(`Ingredient '${args.id}' not found`);
+        return result;
+      }
+
+      case "discover_ingredient_uses": {
+        assertScope(auth, "read:ingredients");
+        if (!args.id) throw new Error("Missing required parameter 'id'");
+        const result = await this.graphTraversalService.discoverIngredientUses(
+          String(args.id),
+          args.homeCuisine ? String(args.homeCuisine) : undefined,
+        );
         if (!result) throw new Error(`Ingredient '${args.id}' not found`);
         return result;
       }
