@@ -944,7 +944,7 @@ export class GraphTraversalService {
     const exact = rows.find((r) => r.name.toLowerCase() === lower);
     if (exact) return { id: exact.id, name: exact.name };
     const byAlias = rows.find((r) =>
-      (r.aliases || []).some((a) => a.toLowerCase() === lower),
+      (r.aliases || []).some((a) => a.split(":")[0].trim().toLowerCase() === lower),
     );
     if (byAlias) return { id: byAlias.id, name: byAlias.name };
     const partial = rows.find((r) => r.name.toLowerCase().includes(lower));

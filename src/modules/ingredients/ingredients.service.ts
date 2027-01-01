@@ -1462,7 +1462,7 @@ export class IngredientsService {
       .select({ name: ingredients.name })
       .from(ingredients)
       .where(
-        sql`EXISTS (SELECT 1 FROM unnest(${ingredients.aliases}) a WHERE LOWER(a) = LOWER(${cleanQuery}))`,
+        sql`EXISTS (SELECT 1 FROM unnest(${ingredients.aliases}) a WHERE LOWER(split_part(a, ':', 1)) = LOWER(${cleanQuery}))`,
       )
       .limit(1);
 
