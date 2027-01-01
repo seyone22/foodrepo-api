@@ -423,7 +423,7 @@ export class McpService {
             axes: {
               type: "string",
               default: "partOf",
-              description: "Comma-separated axes ('partOf', 'pairsWith', 'derivatives', 'substitutes', 'varieties') or 'all'",
+              description: "Comma-separated axes ('partOf', 'usedIn', 'pairsWith', 'derivatives', 'substitutes', 'varieties') or 'all'",
             },
           },
         },

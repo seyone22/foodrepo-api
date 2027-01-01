@@ -1037,6 +1037,7 @@ export class GraphTraversalService {
         derivatives: ingredients.derivatives,
         substitutes: ingredients.substitutes,
         varieties: ingredients.varieties,
+        usedIn: ingredients.usedIn,
       })
       .from(ingredients);
 
@@ -1062,7 +1063,7 @@ export class GraphTraversalService {
         to: toNode,
         hops: 0,
         axes: [axesParam || "partOf"],
-        path: [{ id: fromNode.id, name: fromNode.name, edgeType: null, direction: null }],
+        path: [{ id: fromNode.id, name: fromNode.name, kind: "ingredient" as const, edgeType: null, direction: null }],
       };
     }
 
@@ -1072,25 +1073,79 @@ export class GraphTraversalService {
       .filter(Boolean);
     const useAll = rawAxes.includes("all");
     const activeAxes = useAll
-      ? ["partOf", "pairsWith", "derivatives", "substitutes", "varieties"]
+      ? ["partOf", "usedIn", "pairsWith", "derivatives", "substitutes", "varieties"]
       : rawAxes;
 
     const byId = new Map(rows.map((r) => [r.id, r]));
+    const virtualNodes = new Map<string, { id: string; name: string; kind: "usedIn" | "culinaryCategory" }>();
     const adj = new Map<
       string,
       Array<{ toId: string; edgeType: string; direction: "up" | "down" | "lateral" }>
     >();
 
+    const hasNode = (id: string) => byId.has(id) || virtualNodes.has(id);
     const addEdge = (
       a: string,
       b: string,
       edgeType: string,
       direction: "up" | "down" | "lateral",
     ) => {
-      if (!byId.has(a) || !byId.has(b) || a === b) return;
+      if (!hasNode(a) || !hasNode(b) || a === b) return;
       if (!adj.has(a)) adj.set(a, []);
       adj.get(a)!.push({ toId: b, edgeType, direction });
     };
+
+    if (activeAxes.includes("usedIn")) {
+      const catMap = new Map<string, string>();
+      try {
+        const res = await db.execute(sql`SELECT term, category FROM foodrepo.culinary_uses`);
+        const catRows = (res as unknown as { rows?: Array<{ term: string; category: string }> }).rows || (Array.isArray(res) ? res : []);
+        for (const cr of catRows as Array<{ term: string; category: string }>) {
+          if (cr.term && cr.category) catMap.set(cr.term, cr.category);
+        }
+      } catch {
+        // Fallback: direct shared usedIn terms without category rollup
+      }
+
+      const inferCulinaryCategory = (t: string): string | null => {
+        if (/(cocktail|smoothie|juice|milkshake|tea|coffee|latte|espresso|mocha|liqueur|wine|beer|cider|punch|lemonade|drink|beverage|infusion|soda|mocktail|sangria|spritz)/.test(t)) return "beverage";
+        if (/(bread|cake|cookie|pastry|pastries|tart|muffin|cupcake|brownie|pie|biscuit|scone|croissant|brioche|waffle|pancake|crepe|baking|donut|doughnut|bagel|focaccia|pizza|flatbread)/.test(t)) return "bakery & pastry";
+        if (/(dessert|ice cream|sorbet|gelato|pudding|mousse|frosting|icing|truffle|fudge|candy|confection|tiramisu|trifle|custard|cheesecake|parfait|compote|caramel|ganache|jam|jelly|marmalade|preserve|syrup|tapioca pearl)/.test(t)) return "confectionery & dessert";
+        if (/(sauce|marinade|dressing|vinaigrette|gravy|dip|salsa|chutney|relish|condiment|pesto|aioli|mayo|spread|paste|brine|glaze|roux)/.test(t)) return "sauce, condiment & marinade";
+        if (/(cheese board|charcuterie|nachos|appetizer|snack|chip|fries|bruschetta|crostini|canape|tapas|mezze|popcorn|pretzel|cracker)/.test(t)) return "snack & appetizer";
+        if (/(seasoning|spice|rub|garnish|topping|stock|broth)/.test(t)) return "seasoning & garnish";
+        if (/(curry|stew|soup|salad|stir-fry|pasta|risotto|taco|sandwich|burger|casserole|roast|braise|paella|lasagna|gumbo|mallung|manioc)/.test(t)) return "savory dish";
+        return null;
+      };
+
+      const rootId = "culinaryCategory:culinary use";
+      virtualNodes.set(rootId, { id: rootId, name: "culinary use", kind: "culinaryCategory" });
+
+      for (const r of rows) {
+        if (!Array.isArray(r.usedIn)) continue;
+        for (const rawTerm of r.usedIn) {
+          const term = (rawTerm || "").trim().toLowerCase();
+          if (!term) continue;
+          const termId = `usedIn:${term}`;
+          if (!virtualNodes.has(termId)) {
+            virtualNodes.set(termId, { id: termId, name: term, kind: "usedIn" });
+            const cat = catMap.get(term) || inferCulinaryCategory(term);
+            if (cat) {
+              const catId = `culinaryCategory:${cat}`;
+              if (!virtualNodes.has(catId)) {
+                virtualNodes.set(catId, { id: catId, name: cat, kind: "culinaryCategory" });
+                addEdge(catId, rootId, "usedIn", "up");
+                addEdge(rootId, catId, "usedIn", "down");
+              }
+              addEdge(termId, catId, "usedIn", "up");
+              addEdge(catId, termId, "usedIn", "down");
+            }
+          }
+          addEdge(r.id, termId, "usedIn", "up");
+          addEdge(termId, r.id, "usedIn", "down");
+        }
+      }
+    }
 
     for (const r of rows) {
       if (activeAxes.includes("partOf")) {
@@ -1168,16 +1223,19 @@ export class GraphTraversalService {
     const path: Array<{
       id: string;
       name: string;
+      kind: "ingredient" | "usedIn" | "culinaryCategory";
       edgeType: string | null;
       direction: "up" | "down" | "lateral" | null;
     }> = [];
     let curId: string | undefined = toNode.id;
     while (curId) {
-      const node = byId.get(curId)!;
+      const ingNode = byId.get(curId);
+      const virtNode = virtualNodes.get(curId);
       const step = prev.get(curId);
       path.unshift({
-        id: node.id,
-        name: node.name,
+        id: curId,
+        name: ingNode ? ingNode.name : virtNode!.name,
+        kind: ingNode ? "ingredient" : virtNode!.kind,
         edgeType: step ? step.edgeType : null,
         direction: step ? step.direction : null,
       });
