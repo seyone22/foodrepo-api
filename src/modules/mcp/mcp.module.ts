@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { GraphModule } from "../graph/graph.module";
 import { IngredientsModule } from "../ingredients/ingredients.module";
 import { MarketsModule } from "../markets/markets.module";
 import { ProductsModule } from "../products/products.module";
@@ -9,7 +10,7 @@ import { OAuthController } from "./oauth.controller";
 import { WellKnownController } from "./well-known.controller";
 
 @Module({
-  imports: [IngredientsModule, MarketsModule, ProductsModule, RecipesModule],
+  imports: [GraphModule, IngredientsModule, MarketsModule, ProductsModule, RecipesModule],
   controllers: [McpController, OAuthController, WellKnownController],
   providers: [McpService],
   exports: [McpService],

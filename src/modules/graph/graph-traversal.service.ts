@@ -926,4 +926,271 @@ export class GraphTraversalService {
       note,
     };
   }
+
+  private async resolveIngredientNode(
+    idOrQuery: string,
+    rows: Array<{ id: string; name: string; aliases: string[] | null }>,
+  ): Promise<{ id: string; name: string } | null> {
+    const clean = idOrQuery.trim();
+    if (!clean) return null;
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+    if (isUuid) {
+      const pgId = toPgId(clean);
+      const hit = rows.find((r) => r.id === clean || (pgId && r.id === pgId));
+      return hit ? { id: hit.id, name: hit.name } : null;
+    }
+    const lower = clean.toLowerCase();
+    const exact = rows.find((r) => r.name.toLowerCase() === lower);
+    if (exact) return { id: exact.id, name: exact.name };
+    const byAlias = rows.find((r) =>
+      (r.aliases || []).some((a) => a.toLowerCase() === lower),
+    );
+    if (byAlias) return { id: byAlias.id, name: byAlias.name };
+    const partial = rows.find((r) => r.name.toLowerCase().includes(lower));
+    return partial ? { id: partial.id, name: partial.name } : null;
+  }
+
+  private extractIds(list: unknown): string[] {
+    if (!Array.isArray(list)) return [];
+    const out: string[] = [];
+    for (const item of list) {
+      if (item && typeof item === "object") {
+        const obj = item as { id?: unknown; targetId?: unknown };
+        const id = typeof obj.id === "string" ? obj.id : typeof obj.targetId === "string" ? obj.targetId : null;
+        if (id) out.push(id);
+      }
+    }
+    return out;
+  }
+
+  async getIngredientLineage(idOrQuery: string) {
+    const rows = await db
+      .select({
+        id: ingredients.id,
+        name: ingredients.name,
+        aliases: ingredients.aliases,
+        partOf: ingredients.partOf,
+      })
+      .from(ingredients);
+
+    const start = await this.resolveIngredientNode(idOrQuery, rows);
+    if (!start) return null;
+
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const lineage: Array<{
+      id: string;
+      name: string;
+      depth: number;
+      parents: Array<{ id: string; name: string }>;
+    }> = [];
+
+    const visited = new Set<string>([start.id]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: start.id, depth: 0 }];
+    let reachesFood = false;
+
+    while (queue.length > 0 && lineage.length < 64) {
+      const { id, depth } = queue.shift()!;
+      const node = byId.get(id);
+      if (!node) continue;
+      if (node.name.toLowerCase() === "food") reachesFood = true;
+
+      const parentIds = this.extractIds(node.partOf);
+      const parents = parentIds
+        .map((pid) => byId.get(pid))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p))
+        .map((p) => ({ id: p.id, name: p.name }));
+
+      lineage.push({ id: node.id, name: node.name, depth, parents });
+
+      if (depth < 15) {
+        for (const p of parents) {
+          if (!visited.has(p.id)) {
+            visited.add(p.id);
+            queue.push({ id: p.id, depth: depth + 1 });
+          }
+        }
+      }
+    }
+
+    return {
+      ingredient: start,
+      reachesFood,
+      maxDepth: lineage.reduce((m, n) => Math.max(m, n.depth), 0),
+      lineage,
+    };
+  }
+
+  async findIngredientPath(
+    fromQuery: string,
+    toQuery: string,
+    axesParam?: string,
+    maxDepth = 10,
+  ) {
+    const rows = await db
+      .select({
+        id: ingredients.id,
+        name: ingredients.name,
+        aliases: ingredients.aliases,
+        partOf: ingredients.partOf,
+        pairsWith: ingredients.pairsWith,
+        derivatives: ingredients.derivatives,
+        substitutes: ingredients.substitutes,
+        varieties: ingredients.varieties,
+      })
+      .from(ingredients);
+
+    const fromNode = await this.resolveIngredientNode(fromQuery, rows);
+    const toNode = await this.resolveIngredientNode(toQuery, rows);
+    if (!fromNode || !toNode) {
+      return {
+        found: false,
+        error: !fromNode
+          ? `Source ingredient '${fromQuery}' not found`
+          : `Target ingredient '${toQuery}' not found`,
+        from: fromNode,
+        to: toNode,
+        hops: 0,
+        path: [],
+      };
+    }
+
+    if (fromNode.id === toNode.id) {
+      return {
+        found: true,
+        from: fromNode,
+        to: toNode,
+        hops: 0,
+        axes: [axesParam || "partOf"],
+        path: [{ id: fromNode.id, name: fromNode.name, edgeType: null, direction: null }],
+      };
+    }
+
+    const rawAxes = (axesParam || "partOf")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const useAll = rawAxes.includes("all");
+    const activeAxes = useAll
+      ? ["partOf", "pairsWith", "derivatives", "substitutes", "varieties"]
+      : rawAxes;
+
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const adj = new Map<
+      string,
+      Array<{ toId: string; edgeType: string; direction: "up" | "down" | "lateral" }>
+    >();
+
+    const addEdge = (
+      a: string,
+      b: string,
+      edgeType: string,
+      direction: "up" | "down" | "lateral",
+    ) => {
+      if (!byId.has(a) || !byId.has(b) || a === b) return;
+      if (!adj.has(a)) adj.set(a, []);
+      adj.get(a)!.push({ toId: b, edgeType, direction });
+    };
+
+    for (const r of rows) {
+      if (activeAxes.includes("partOf")) {
+        for (const pid of this.extractIds(r.partOf)) {
+          addEdge(r.id, pid, "partOf", "up");
+          addEdge(pid, r.id, "partOf", "down");
+        }
+      }
+      if (activeAxes.includes("pairsWith")) {
+        for (const pid of this.extractIds(r.pairsWith)) {
+          addEdge(r.id, pid, "pairsWith", "lateral");
+          addEdge(pid, r.id, "pairsWith", "lateral");
+        }
+      }
+      if (activeAxes.includes("derivatives")) {
+        for (const did of this.extractIds(r.derivatives)) {
+          addEdge(r.id, did, "derivatives", "down");
+          addEdge(did, r.id, "derivatives", "up");
+        }
+      }
+      if (activeAxes.includes("substitutes")) {
+        for (const sid of this.extractIds(r.substitutes)) {
+          addEdge(r.id, sid, "substitutes", "lateral");
+          addEdge(sid, r.id, "substitutes", "lateral");
+        }
+      }
+      if (activeAxes.includes("varieties")) {
+        for (const vid of this.extractIds(r.varieties)) {
+          addEdge(r.id, vid, "varieties", "down");
+          addEdge(vid, r.id, "varieties", "up");
+        }
+      }
+    }
+
+    const cappedDepth = Math.min(15, Math.max(1, maxDepth));
+    const visited = new Set<string>([fromNode.id]);
+    const prev = new Map<
+      string,
+      { fromId: string; edgeType: string; direction: "up" | "down" | "lateral" }
+    >();
+    const queue: Array<{ id: string; depth: number }> = [{ id: fromNode.id, depth: 0 }];
+
+    let found = false;
+    while (queue.length > 0) {
+      const { id, depth } = queue.shift()!;
+      if (id === toNode.id) {
+        found = true;
+        break;
+      }
+      if (depth >= cappedDepth) continue;
+      for (const edge of adj.get(id) || []) {
+        if (!visited.has(edge.toId)) {
+          visited.add(edge.toId);
+          prev.set(edge.toId, {
+            fromId: id,
+            edgeType: edge.edgeType,
+            direction: edge.direction,
+          });
+          queue.push({ id: edge.toId, depth: depth + 1 });
+        }
+      }
+    }
+
+    if (!found) {
+      return {
+        found: false,
+        from: fromNode,
+        to: toNode,
+        axes: activeAxes,
+        hops: 0,
+        path: [],
+      };
+    }
+
+    const path: Array<{
+      id: string;
+      name: string;
+      edgeType: string | null;
+      direction: "up" | "down" | "lateral" | null;
+    }> = [];
+    let curId: string | undefined = toNode.id;
+    while (curId) {
+      const node = byId.get(curId)!;
+      const step = prev.get(curId);
+      path.unshift({
+        id: node.id,
+        name: node.name,
+        edgeType: step ? step.edgeType : null,
+        direction: step ? step.direction : null,
+      });
+      curId = step?.fromId;
+    }
+
+    return {
+      found: true,
+      from: fromNode,
+      to: toNode,
+      axes: activeAxes,
+      hops: Math.max(0, path.length - 1),
+      path,
+    };
+  }
 }

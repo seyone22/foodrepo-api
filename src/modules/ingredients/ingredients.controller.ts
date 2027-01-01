@@ -57,6 +57,7 @@ import {
   mergeIngredientsSchema,
 } from "./dto/ingredients.dto";
 import { IngredientsService } from "./ingredients.service";
+import { GraphTraversalService } from "../graph/graph-traversal.service";
 
 @ApiTags("Ingredients")
 @Controller("ingredients")
@@ -65,6 +66,7 @@ export class IngredientsController {
     private readonly ingredientsService: IngredientsService,
     private readonly aiService: RecipeAiService,
     private readonly marketsService: MarketsService,
+    private readonly graphTraversalService: GraphTraversalService,
   ) {}
 
   @Get()
@@ -483,6 +485,56 @@ export class IngredientsController {
     queryDto: ClaimIngredientsDto,
   ) {
     return this.ingredientsService.claimIngredients(queryDto);
+  }
+
+  @Get("path")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Find shortest graph path between two ingredients",
+    description:
+      "Traverses FoodOn partOf botanical lineage (default) or specified axes (partOf, pairsWith, derivatives, substitutes, varieties, all) to find the shortest path between two ingredients.",
+  })
+  @ApiQuery({ name: "from", required: true, type: String, description: "Source ingredient name or UUID (e.g. 'chocolate')" })
+  @ApiQuery({ name: "to", required: true, type: String, description: "Target ingredient name or UUID (e.g. 'coffee')" })
+  @ApiQuery({ name: "axes", required: false, type: String, description: "Comma-separated axes or 'all' (default: 'partOf')" })
+  @ApiQuery({ name: "maxDepth", required: false, type: Number, description: "Maximum traversal hops (1-15, default: 10)" })
+  @ApiResponse({ status: 200, description: "Shortest path result." })
+  async findIngredientPath(
+    @Query("from") from?: string,
+    @Query("to") to?: string,
+    @Query("axes") axes?: string,
+    @Query("maxDepth") maxDepthParam?: string,
+  ) {
+    if (!from?.trim() || !to?.trim()) {
+      throw new BadRequestException("Query parameters 'from' and 'to' are required.");
+    }
+    const maxDepth = maxDepthParam ? Number(maxDepthParam) : 10;
+    const result = await this.graphTraversalService.findIngredientPath(
+      from.trim(),
+      to.trim(),
+      axes,
+      Number.isFinite(maxDepth) ? maxDepth : 10,
+    );
+    if (!result.from || !result.to) {
+      throw new NotFoundException(result.error || "Ingredient not found");
+    }
+    return result;
+  }
+
+  @Get(":id/lineage")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Get FoodOn botanical/origin partOf lineage up to root 'food'",
+  })
+  @ApiParam({ name: "id", description: "Ingredient UUID or name" })
+  @ApiResponse({ status: 200, description: "Botanical/origin lineage up to food." })
+  @ApiResponse({ status: 404, description: "Ingredient not found." })
+  async getIngredientLineage(@Param("id") id: string) {
+    const result = await this.graphTraversalService.getIngredientLineage(id);
+    if (!result) {
+      throw new NotFoundException(`Ingredient '${id}' not found`);
+    }
+    return result;
   }
 
   @Get(":id")

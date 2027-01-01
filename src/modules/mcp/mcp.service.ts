@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { convertQuantity } from "../../common/utils/unit-conversion.util";
+import { GraphTraversalService } from "../graph/graph-traversal.service";
 import { IngredientsService } from "../ingredients/ingredients.service";
 import { MarketsService } from "../markets/markets.service";
 import { createPolaSubmissionSchema } from "../markets/dto/markets.dto";
@@ -14,6 +15,7 @@ export class McpService {
     private readonly marketsService: MarketsService,
     private readonly barcodeService: BarcodeService,
     private readonly recipeAnalysisService: RecipeAnalysisService,
+    private readonly graphTraversalService: GraphTraversalService,
   ) {}
 
   getToolsList() {
@@ -397,6 +399,55 @@ export class McpService {
           },
         },
       },
+      {
+        name: "find_ingredient_path",
+        description:
+          "Find the shortest graph traversal path between two ingredients (e.g. 'chocolate' to 'coffee') across FoodOn partOf botanical lineage or all culinary relations.",
+        annotations: {
+          title: "Find Ingredient Graph Path",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["from", "to"],
+          properties: {
+            from: {
+              type: "string",
+              description: "Source ingredient name or UUID (e.g. 'chocolate')",
+            },
+            to: {
+              type: "string",
+              description: "Target ingredient name or UUID (e.g. 'coffee')",
+            },
+            axes: {
+              type: "string",
+              default: "partOf",
+              description: "Comma-separated axes ('partOf', 'pairsWith', 'derivatives', 'substitutes', 'varieties') or 'all'",
+            },
+          },
+        },
+      },
+      {
+        name: "get_ingredient_lineage",
+        description:
+          "Trace an ingredient's FoodOn botanical/origin partOf hierarchy upward to the root 'food' node.",
+        annotations: {
+          title: "Get Ingredient FoodOn Lineage",
+          readOnlyHint: true,
+          destructiveHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: {
+              type: "string",
+              description: "Ingredient UUID or canonical name",
+            },
+          },
+        },
+      },
     ];
   }
 
@@ -531,6 +582,26 @@ export class McpService {
         assertScope(auth, "read:products");
         if (!args.barcode) throw new Error("Missing required parameter 'barcode'");
         return this.barcodeService.lookupByBarcode(String(args.barcode));
+      }
+
+      case "find_ingredient_path": {
+        assertScope(auth, "read:ingredients");
+        if (!args.from || !args.to) {
+          throw new Error("Missing required parameters 'from' and 'to'");
+        }
+        return this.graphTraversalService.findIngredientPath(
+          String(args.from),
+          String(args.to),
+          args.axes ? String(args.axes) : "partOf",
+        );
+      }
+
+      case "get_ingredient_lineage": {
+        assertScope(auth, "read:ingredients");
+        if (!args.id) throw new Error("Missing required parameter 'id'");
+        const result = await this.graphTraversalService.getIngredientLineage(String(args.id));
+        if (!result) throw new Error(`Ingredient '${args.id}' not found`);
+        return result;
       }
 
       default:
